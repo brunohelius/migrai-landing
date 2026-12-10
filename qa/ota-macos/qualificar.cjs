@@ -163,11 +163,21 @@ async function rejectDamagedSuccessor(reopened, page) {
 }
 
 async function confirmProfile(env, originalProfile, desired) {
-  // The new process has already launched on its own. Ask it to quit through
-  // macOS, then open the actual signed bundle and read its persisted settings.
-  execFileSync('/usr/bin/osascript', ['-e', 'tell application id "br.com.migrai.desktop" to quit'])
-  for (let i = 0; i < 60 && runningAppPids().length; i++) await delay(1000)
-  assert.equal(runningAppPids().length, 0)
+  // ShipIt can start the new process before macOS has registered its Apple Events endpoint.
+  const pids = runningAppPids()
+  assert.equal(pids.length,1,'Processo principal ambíguo após instalação')
+  const pid = pids[0]
+  const launch = () => execFileSync('/usr/bin/osascript',
+    ['-l', 'JavaScript', path.join(__dirname,'lancamento.js'), String(pid)], {encoding:'utf8',timeout:10000}).trim()
+  for (let i=0; i<120 && launch()==='starting'; i++) await delay(1000)
+  assert.equal(launch(),'ready','O novo processo não ficou pronto')
+  console.log('Aplicativo iniciado pelo macOS', JSON.stringify({pid,version:finalVersion}))
+  await delay(8000)
+  assert.equal(launch(),'ready','Aplicativo encerrou prematuramente')
+  execFileSync('/usr/bin/osascript', ['-e', 'tell application id "br.com.migrai.desktop" to quit'], {timeout:90000})
+  for (let i = 0; i < 120 && runningAppPids().length; i++) await delay(1000)
+  assert.equal(runningAppPids().length, 0, 'O aplicativo relançado não encerrou pelo macOS')
+  console.log('Encerramento normal confirmado')
   const reopened = await _electron.launch({executablePath: executable, env, timeout: 180000})
   try {
     const identity = await reopened.evaluate(({app}) => [app.getVersion(), app.getPath('userData')])
@@ -303,4 +313,4 @@ async function run() {
   }
   throw new Error('Sem troca e relançamento comprovados. Arquivos lidos: ' + [...served].join(', '))
 }
-run().then(() => process.exit(0)).catch(error => {console.error(error.message);process.exit(1)})
+run().then(() => process.exit(0)).catch(error => {console.error(error.message);console.error(String(error.stack).split("\n").filter(line => line.includes("qualificar.cjs:")).join("\n"));process.exit(1)})
