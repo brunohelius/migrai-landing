@@ -12,7 +12,7 @@ assert.equal(process.env.GITHUB_ACTIONS, 'true')
 assert.equal(process.env.GITHUB_REPOSITORY, 'brunohelius/migrai-landing')
 assert.ok(root.startsWith(process.env.RUNNER_TEMP + '/migrai-ota.'))
 const { _electron } = require(path.join(root, 'driver/package'))
-const bundle = path.join(root, 'Applications/MIGRAI Desktop.app')
+const bundle = '/Applications/MIGRAI Desktop.app'
 const executable = path.join(bundle, 'Contents/MacOS/MIGRAI Desktop')
 const official = 'https://desktop.apps.migrai.com.br/updates/darwin/arm64/'
 const archive = 'Migrai-1.0.16-mac-arm64.zip'
@@ -92,16 +92,30 @@ async function run() {
   assert.ok(served.has('latest-mac.yml'))
   assert.equal(offer.mechanism, 'electron-updater')
   // Uses the production command backing the Update button. Native ShipIt owns the relaunch.
+  const stages = new Set()
+  await page.exposeFunction('migraiRecordUpdateProgress', stage => {
+    if (typeof stage === 'string' && !stages.has(stage)) { stages.add(stage); console.log('Etapa:',stage) }
+  })
+  await page.evaluate(() => window.hermesDesktop.updates.onProgress?.(ev => window.migraiRecordUpdateProgress(ev.stage)))
   let applyError
   void page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
+    console.log('Handoff', JSON.stringify({ok:result?.ok, handedOff:result?.handedOff,
+      mechanism:result?.mechanism, message:result?.message?.slice(0,200)}))
     if (result?.ok === false) applyError = new Error('Atualização recusada: ' + result.error)
   }).catch(error => {
     if (!/closed|destroyed|navigation|navigat/i.test(error.message)) applyError = error
   })
   const deadline = Date.now() + 8 * 60 * 1000
+  let nextReport = Date.now()
   while (Date.now() < deadline) {
     if (applyError) throw applyError
     const pids = runningAppPids()
+    if (Date.now() >= nextReport) {
+      nextReport = Date.now() + 30000
+      const version = fs.existsSync(path.join(bundle,'Contents/Info.plist')) ? execFileSync('/usr/libexec/PlistBuddy',
+        ['-c','Print CFBundleShortVersionString',path.join(bundle,'Contents/Info.plist')],{encoding:'utf8'}).trim() : null
+      console.log('Instalação em disco',JSON.stringify({version,pids,oldPid,served:[...served]}))
+    }
     if (!pids.includes(oldPid) && pids.length && served.has(archive)) {
       const version = execFileSync('/usr/libexec/PlistBuddy', ['-c','Print CFBundleShortVersionString',
         path.join(bundle, 'Contents/Info.plist')], {encoding:'utf8'}).trim()
