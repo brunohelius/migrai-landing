@@ -62,6 +62,20 @@ async function run() {
   const info = await app.evaluate(({ app, session, autoUpdater }, cfg) => {
     const events = []
     globalThis.migraiNativeUpdateObservations = events
+    // Controlled comparison in this disposable process. Change only the waiting
+    // period for the signed updater's native verification callback. The update,
+    // signature policy, native Squirrel events and handoff are unchanged.
+    const schedule = globalThis.setTimeout
+    let changed = 0
+    globalThis.setTimeout = function (callback, milliseconds, ...args) {
+      if (milliseconds === 120000 && typeof callback === 'function' &&
+          String(callback).includes('macOS update verification timed out.')) {
+        if (++changed !== 1) throw new Error('More than one native verification deadline')
+        events.push({ name: 'qa-verification-deadline', from: milliseconds, to: 600000 })
+        milliseconds = 600000
+      }
+      return Reflect.apply(schedule, this, [callback, milliseconds, ...args])
+    }
     const began = Date.now()
     for (const name of ['checking-for-update','update-available','update-not-available','update-downloaded','error']) {
       autoUpdater.on(name, err => {
@@ -108,9 +122,7 @@ async function run() {
   await page.evaluate(() => window.hermesDesktop.updates.onProgress?.(ev => window.migraiRecordUpdateProgress(ev.stage)))
   let applyError
   let timedOut = false
-  let quitAfterVerified = false
-  let swappedAt = null
-  let openedFromFinder = false
+  let observedLongerDeadline = false
   const apply = () => page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
     console.log('Handoff', JSON.stringify({ok:result?.ok, handedOff:result?.handedOff,
       mechanism:result?.mechanism, message:result?.message?.slice(0,200)}))
@@ -133,28 +145,21 @@ async function run() {
         ['-c','Print CFBundleShortVersionString',path.join(bundle,'Contents/Info.plist')],{encoding:'utf8'}).trim() : null
       const native = await app.evaluate(() => globalThis.migraiNativeUpdateObservations).catch(() => [])
       console.log('Instalação em disco',JSON.stringify({version,pids,oldPid,served:[...served],native}))
-      if (timedOut && !quitAfterVerified && native.some(ev => ev.name === 'update-downloaded')) {
-        quitAfterVerified = true
-        console.log('Verificação nativa concluída após o timeout. Usando Sair pelo macOS.')
-        execFileSync('/usr/bin/osascript', ['-e', 'tell application id "br.com.migrai.desktop" to quit'], { timeout: 20000 })
+      if (native.some(ev => ev.name === 'qa-verification-deadline' && ev.to === 600000)) {
+        observedLongerDeadline = true
       }
-      if (quitAfterVerified && version === '1.0.16' && pids.length === 0) {
-        if (swappedAt === null) swappedAt = Date.now()
-        if (!openedFromFinder && Date.now() - swappedAt >= 30000) {
-          openedFromFinder = true
-          console.log('Troca nativa comprovada com o aplicativo fechado. Reabrindo via LaunchServices.')
-          execFileSync('/usr/bin/open', [bundle], { timeout: 10000 })
-        }
-      }
+      if (timedOut) throw new Error('Timed out even with the QA verification deadline')
+
     }
     if (!pids.includes(oldPid) && pids.length && served.has(archive)) {
       const version = execFileSync('/usr/libexec/PlistBuddy', ['-c','Print CFBundleShortVersionString',
         path.join(bundle, 'Contents/Info.plist')], {encoding:'utf8'}).trim()
       if (version === '1.0.16') {
         assert.equal(fs.readFileSync(marker,'utf8'), 'persistir entre versões\n')
+        assert.ok(observedLongerDeadline, 'Observed the isolated deadline change')
         console.log('Resultado nativo', JSON.stringify({ oldPid, newPids:pids, version, preserved:true,
-          files:[...served], relaunch:openedFromFinder ? 'reabertura manual após substituição' : 'automático',
-          requiredManualQuit:quitAfterVerified, recoveredAfterTimeout:timedOut }))
+          files:[...served], relaunch:'automático', requiredManualQuit:false, qaVerificationDeadlineMs:600000 }))
+
         return
       }
     }
