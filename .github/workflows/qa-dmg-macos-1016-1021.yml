@@ -1,0 +1,31 @@
+name: Recuperação do MIGRAI 1.0.16 com o instalador público 1.0.21
+on:
+  push:
+    branches: [codex/qa-dmg-macos-1016-1021]
+    paths:
+      - .github/workflows/qa-dmg-macos-1016-1021.yml
+      - qa/recuperacao-macos/**
+permissions: {}
+jobs:
+  atualizar:
+    if: github.repository == 'brunohelius/migrai-landing' && github.event.repository.private == false
+    name: Instalação do DMG sobre ${{ matrix.anterior }}
+    strategy:
+      fail-fast: false
+      matrix:
+        anterior: ["1.0.16"]
+    runs-on: macos-26
+    timeout-minutes: 42
+    steps:
+      - name: Obter a revisão pública do ensaio
+        run: |
+          set -eu
+          git init -q .
+          git fetch -q --no-tags --depth=1 https://github.com/brunohelius/migrai-landing.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Verificar o instalador público e a preservação do perfil
+        env:
+          QA_INITIAL_VERSION: ${{ matrix.anterior }}
+          QA_RUNNER_ENV: ${{ runner.environment }}
+        run: bash qa/recuperacao-macos/verificar.sh
