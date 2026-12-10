@@ -44,6 +44,10 @@ if ! node qa/ota-macos/qualificar.cjs; then
   for f in "$HOME/Library/Caches/br.com.migrai.desktop.ShipIt/ShipIt_stderr.log" "$HOME/Library/Caches/br.com.migrai.desktop.ShipIt/ShipIt_stdout.log"; do
     if test -f "$f"; then grep -Ei 'error|failed|install|launch|abort|disk|code sign' "$f" | tail -15 | cut -c1-420 || true; fi
   done
+  if test -d "$HOME/Library/Caches/br.com.migrai.desktop.ShipIt"; then
+    du -hd 2 "$HOME/Library/Caches/br.com.migrai.desktop.ShipIt" | tail -10
+  fi
+  /usr/bin/log show --style compact --info --last 10m --predicate 'process == "ShipIt" AND (eventMessage CONTAINS[c] "error" OR eventMessage CONTAINS[c] "install" OR eventMessage CONTAINS[c] "launch")' 2>/dev/null | tail -20 | cut -c1-420 || true
   exit 1
 fi
 verify_app 1.0.16

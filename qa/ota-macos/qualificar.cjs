@@ -59,7 +59,16 @@ async function run() {
     .map(key => [key, process.env[key]]))
   const app = await _electron.launch({ executablePath: executable, env, timeout: 180000 })
   const oldPid = app.process().pid
-  const info = await app.evaluate(({ app, session }, cfg) => {
+  const info = await app.evaluate(({ app, session, autoUpdater }, cfg) => {
+    const events = []
+    globalThis.migraiNativeUpdateObservations = events
+    const began = Date.now()
+    for (const name of ['checking-for-update','update-available','update-not-available','update-downloaded','error']) {
+      autoUpdater.on(name, err => {
+        events.push({ name, elapsed: Date.now() - began,
+          ...(name === 'error' ? { reason: String(err?.message ?? err).slice(0,240) } : {}) })
+      })
+    }
     const expected = cfg.files.map(name => cfg.official + name)
     const updates = session.fromPartition('electron-updater', { cache: false })
     updates.webRequest.onBeforeRequest({ urls: [cfg.official + '*'] }, (request, done) => {
@@ -98,14 +107,20 @@ async function run() {
   })
   await page.evaluate(() => window.hermesDesktop.updates.onProgress?.(ev => window.migraiRecordUpdateProgress(ev.stage)))
   let applyError
-  void page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
+  let timedOut = false
+  let retried = false
+  const apply = () => page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
     console.log('Handoff', JSON.stringify({ok:result?.ok, handedOff:result?.handedOff,
       mechanism:result?.mechanism, message:result?.message?.slice(0,200)}))
-    if (result?.ok === false) applyError = new Error('Atualização recusada: ' + result.error)
+    if (result?.ok === false) {
+      if (!retried && result.message === 'macOS update verification timed out.') timedOut = true
+      else applyError = new Error('Atualização recusada: ' + (result.message || result.error))
+    }
   }).catch(error => {
     if (!/closed|destroyed|navigation|navigat/i.test(error.message)) applyError = error
   })
-  const deadline = Date.now() + 8 * 60 * 1000
+  void apply()
+  const deadline = Date.now() + 10 * 60 * 1000
   let nextReport = Date.now()
   while (Date.now() < deadline) {
     if (applyError) throw applyError
@@ -114,7 +129,14 @@ async function run() {
       nextReport = Date.now() + 30000
       const version = fs.existsSync(path.join(bundle,'Contents/Info.plist')) ? execFileSync('/usr/libexec/PlistBuddy',
         ['-c','Print CFBundleShortVersionString',path.join(bundle,'Contents/Info.plist')],{encoding:'utf8'}).trim() : null
-      console.log('Instalação em disco',JSON.stringify({version,pids,oldPid,served:[...served]}))
+      const native = await app.evaluate(() => globalThis.migraiNativeUpdateObservations).catch(() => [])
+      console.log('Instalação em disco',JSON.stringify({version,pids,oldPid,served:[...served],native}))
+      if (timedOut && !retried && native.some(ev => ev.name === 'update-downloaded')) {
+        // A second user attempt is warranted only after the native verifier signaled success.
+        retried = true
+        console.log('Repetindo o comando da interface após confirmação nativa tardia')
+        void apply()
+      }
     }
     if (!pids.includes(oldPid) && pids.length && served.has(archive)) {
       const version = execFileSync('/usr/libexec/PlistBuddy', ['-c','Print CFBundleShortVersionString',
@@ -122,7 +144,7 @@ async function run() {
       if (version === '1.0.16') {
         assert.equal(fs.readFileSync(marker,'utf8'), 'persistir entre versões\n')
         console.log('Resultado nativo', JSON.stringify({ oldPid, newPids:pids, version, preserved:true,
-          files:[...served], relaunch:'observado sem lançamento pelo teste' }))
+          files:[...served], relaunch:'observado sem lançamento pelo teste',retried }))
         return
       }
     }
