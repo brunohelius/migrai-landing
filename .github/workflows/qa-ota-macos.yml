@@ -1,4 +1,4 @@
-name: Diagnosticar verificação OTA do MIGRAI no macOS ARM64
+name: Qualificar OTA depois do evento nativo anterior no macOS ARM64
 on:
   push:
     branches: [codex/qa-ota-macos-1016]
@@ -8,7 +8,7 @@ on:
 permissions: {}
 jobs:
   controle:
-    name: Observar a verificação da 1.0.16 com o ZIP público
+    name: 1.0.16 aguarda evento nativo antes de aplicar 1.0.19
     runs-on: macos-15
     timeout-minutes: 42
     env:

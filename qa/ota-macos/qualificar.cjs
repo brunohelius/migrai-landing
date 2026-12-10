@@ -326,24 +326,14 @@ async function run() {
   const app = await _electron.launch({ executablePath: executable, env, timeout: 180000 })
   const oldPid = app.process().pid
   const info = await app.evaluate(({ app, session, autoUpdater }, cfg) => {
-    globalThis.qaVerifiedBySystem = false
-    globalThis.qaUpdateErrors = []
-    globalThis.qaNativeChecks = []
-    const nativeCheck = autoUpdater.checkForUpdates
-    autoUpdater.checkForUpdates = function (...args) {
-      if (globalThis.qaNativeChecks.length < 15) globalThis.qaNativeChecks.push({ at:Date.now() })
-      return Reflect.apply(nativeCheck, this, args)
+    globalThis.qaNativeEvents = []
+    for (const event of ['checking-for-update','update-available','update-not-available','update-downloaded']) {
+      autoUpdater.on(event, () => { globalThis.qaNativeEvents.push({ event, at:Date.now() }) })
     }
     autoUpdater.on('error', (error) => {
-      const onlyCode = value => typeof value === 'number' || (typeof value === 'string' && /^[A-Z_a-z0-9.-]{1,50}$/.test(value)) ? value : null
-      const chain = []
-      for (let item = error; item && chain.length < 4; item = item.cause ?? item.userInfo?.NSUnderlyingError) {
-        chain.push({ code: onlyCode(item.code), domain: onlyCode(item.domain),
-          message: typeof item.message === 'string' ? item.message.slice(0, 400) : null })
-      }
-      globalThis.qaUpdateErrors.push({at:Date.now(), chain})
+      const safeCode = value => typeof value === 'number' || (typeof value === 'string' && /^[A-Z_a-z0-9.-]{1,50}$/.test(value)) ? value : null
+      globalThis.qaNativeEvents.push({ event:'error', at:Date.now(), domain:safeCode(error.domain), code:safeCode(error.code) })
     })
-    autoUpdater.once('update-downloaded', () => { globalThis.qaVerifiedBySystem = true })
     const expected = cfg.files.map(name => cfg.official + name)
     const updates = session.fromPartition('electron-updater', { cache: false })
     updates.webRequest.onBeforeRequest({ urls: [cfg.official + '*'] }, (request, done) => {
@@ -394,7 +384,7 @@ async function run() {
     if (result?.handedOff) {
       handedOffAt = Date.now()
       cacheObservation.report()
-      void app.evaluate(() => globalThis.qaNativeChecks).then(checks => {
+      void app.evaluate(() => globalThis.qaNativeEvents).then(checks => {
         console.log('Chamadas nativas antes da troca', JSON.stringify(checks))
       }).catch(() => {})
     }
@@ -407,29 +397,36 @@ async function run() {
   }
   filesystemTrace = startFilesystemTrace(oldPid)
   cacheObservation = observeUpdateCache()
+  // Wait for the real background preparation to finish. A clock expiring
+  // in the app is not a signal that the native check finished.
+  const beforeApplyDeadline = Date.now() + 8 * 60 * 1000
+  let nativeBeforeApply
+  while (Date.now() < beforeApplyDeadline) {
+    const events = await app.evaluate(() => globalThis.qaNativeEvents)
+    const checks = events.filter(({event}) => event === 'checking-for-update')
+    const finished = events.filter(({event}) => ['update-downloaded','error','update-not-available'].includes(event))
+    if (checks.length > 0 && finished.length === checks.length && finished.at(-1).at >= checks.at(-1).at) {
+      const result = finished.at(-1)
+      assert.notEqual(result.event,'update-not-available','O verificador anterior não chegou ao pacote desta oferta')
+      nativeBeforeApply = { events, awaited:result.event, nativeDurationMs:result.at-checks.at(-1).at, resumedAt:Date.now() }
+      break
+    }
+    await delay(250)
+  }
+  if (!nativeBeforeApply) {
+    console.log('Eventos sem desfecho do verificador anterior', JSON.stringify(await app.evaluate(() => globalThis.qaNativeEvents)))
+    throw new Error('O verificador anterior não emitiu desfecho. A atualização manual não foi pedida.')
+  }
+  console.log('Verificação anterior encerrada antes da instalação', JSON.stringify(nativeBeforeApply))
   clickUpdate()
   const deadline = Date.now() + 19 * 60 * 1000
   let nextReport = Date.now()
   while (Date.now() < deadline) {
     if (applyError) {
-      console.log('Erro do verificador do sistema', JSON.stringify(await app.evaluate(() =>
-        ({errors:globalThis.qaUpdateErrors, checks:globalThis.qaNativeChecks}))))
+      console.log('Eventos do verificador do sistema', JSON.stringify(await app.evaluate(() => globalThis.qaNativeEvents)))
       filesystemTrace.report()
       cacheObservation.report()
-      if (attempts !== 1 || !applyError.message.includes('macOS update verification timed out.')) throw applyError
-      const timeoutFailure = applyError
-      console.log('Prazo do cliente esgotado. Aguardando o evento nativo antes de tentar de novo.')
-      const end = Date.now() + 6 * 60 * 1000
-      let ready = false
-      while (Date.now() < end && runningAppPids().includes(oldPid)) {
-        ready = await app.evaluate(() => globalThis.qaVerifiedBySystem)
-        if (ready) break
-        await delay(1500)
-      }
-      if (!ready) throw timeoutFailure
-      console.log('Verificação nativa concluída após o limite, uma nova tentativa pelo botão.')
-      applyError = null
-      clickUpdate()
+      throw applyError
     }
     const pids = runningAppPids()
     if (Date.now() >= nextReport) {
