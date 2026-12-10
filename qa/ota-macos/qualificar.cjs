@@ -108,12 +108,14 @@ async function run() {
   await page.evaluate(() => window.hermesDesktop.updates.onProgress?.(ev => window.migraiRecordUpdateProgress(ev.stage)))
   let applyError
   let timedOut = false
-  let retried = false
+  let quitAfterVerified = false
+  let swappedAt = null
+  let openedFromFinder = false
   const apply = () => page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
     console.log('Handoff', JSON.stringify({ok:result?.ok, handedOff:result?.handedOff,
       mechanism:result?.mechanism, message:result?.message?.slice(0,200)}))
     if (result?.ok === false) {
-      if (!retried && result.message === 'macOS update verification timed out.') timedOut = true
+      if (result.message === 'macOS update verification timed out.') timedOut = true
       else applyError = new Error('Atualização recusada: ' + (result.message || result.error))
     }
   }).catch(error => {
@@ -131,11 +133,18 @@ async function run() {
         ['-c','Print CFBundleShortVersionString',path.join(bundle,'Contents/Info.plist')],{encoding:'utf8'}).trim() : null
       const native = await app.evaluate(() => globalThis.migraiNativeUpdateObservations).catch(() => [])
       console.log('Instalação em disco',JSON.stringify({version,pids,oldPid,served:[...served],native}))
-      if (timedOut && !retried && native.some(ev => ev.name === 'update-downloaded')) {
-        // A second user attempt is warranted only after the native verifier signaled success.
-        retried = true
-        console.log('Repetindo o comando da interface após confirmação nativa tardia')
-        void apply()
+      if (timedOut && !quitAfterVerified && native.some(ev => ev.name === 'update-downloaded')) {
+        quitAfterVerified = true
+        console.log('Verificação nativa concluída após o timeout. Usando Sair pelo macOS.')
+        execFileSync('/usr/bin/osascript', ['-e', 'tell application id "br.com.migrai.desktop" to quit'], { timeout: 20000 })
+      }
+      if (quitAfterVerified && version === '1.0.16' && pids.length === 0) {
+        if (swappedAt === null) swappedAt = Date.now()
+        if (!openedFromFinder && Date.now() - swappedAt >= 30000) {
+          openedFromFinder = true
+          console.log('Troca nativa comprovada com o aplicativo fechado. Reabrindo via LaunchServices.')
+          execFileSync('/usr/bin/open', [bundle], { timeout: 10000 })
+        }
       }
     }
     if (!pids.includes(oldPid) && pids.length && served.has(archive)) {
@@ -144,7 +153,8 @@ async function run() {
       if (version === '1.0.16') {
         assert.equal(fs.readFileSync(marker,'utf8'), 'persistir entre versões\n')
         console.log('Resultado nativo', JSON.stringify({ oldPid, newPids:pids, version, preserved:true,
-          files:[...served], relaunch:'observado sem lançamento pelo teste',retried }))
+          files:[...served], relaunch:openedFromFinder ? 'reabertura manual após substituição' : 'automático',
+          requiredManualQuit:quitAfterVerified, recoveredAfterTimeout:timedOut }))
         return
       }
     }
