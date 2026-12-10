@@ -1,0 +1,11 @@
+version: 1.0.21
+files:
+  - url: Migrai-1.0.21-mac-arm64.zip
+    sha512: >-
+      rSqLVzG0amcFTxwZE8XLRDVNwNsxosmsY3rRUw3pTCWOren7JrrrAHbbhrK9z8vdSVf9DZmpd/VLjukK53vIzg==
+    size: 934698601
+  - url: Migrai-1.0.21-mac-arm64.dmg
+    sha512: >-
+      5iiHSiyJ7xSdyRRBEjZC7w8R6CekKaJyJXX+Mh9cy9zwPGmYrM3+70Zl8/xEcOV069E/mVnet4v0SKV/Swf3ZQ==
+    size: 898343136
+releaseDate: '2026-12-10T15:14:07.892Z'
