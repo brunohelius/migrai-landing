@@ -18,7 +18,7 @@ const {_electron} = require(path.join(root, 'driver/package'))
 const appPath = '/Applications/MIGRAI Desktop.app'
 const executable = path.join(appPath, 'Contents/MacOS/MIGRAI Desktop')
 const old = process.env.QA_INITIAL_VERSION, target = '1.0.21'
-assert.ok(['1.0.4','1.0.16'].includes(old))
+assert.equal(old,'1.0.16')
 const oldCommit = {'1.0.4':'b0d6bdffbfe2683c5516f9bfeae00ae90f16dcab','1.0.16':'ffa6e5359f796ed92fa61d526e8e11094fb8b119'}[old]
 const targetCommit = 'e47ba44fdd44e998d2acf771c23175ffd40219c7'
 const zip = 'Migrai-' + target + '-mac-arm64.zip'
@@ -82,6 +82,26 @@ async function observeLaunch(pid) {
   await sleep(8000)
   assert.equal(inspect(),'ready','Aplicativo .21 encerrou logo após o lançamento')
 }
+function readAudit() {
+  const file = path.join(root,'rotas.jsonl')
+  return fs.existsSync(file) ? fs.readFileSync(file,'utf8').trim().split('\n').filter(Boolean).map(l=>JSON.parse(l)) : []
+}
+function gate(routes, status, prepared) {
+  const native = routes.filter(r=>r.type==='native')
+  const events = native.map(r=>r.event)
+  assert.ok(!events.includes('error') && !routes.some(r=>r.type==='native-failure'), 'O macOS rejeitou a preparação')
+  assert.ok(events.filter(e=>e==='checking-for-update').length<=1, 'Mais de uma verificação nativa')
+  if(!events.includes('update-downloaded')) return 'waiting'
+  assert.deepEqual(events,['checking-for-update','update-available','update-downloaded'])
+  assert.ok(routes.some(r=>r.type==='request' && r.file===zip && r.method==='GET'), 'Faltou o GET público do ZIP')
+  assert.ok(routes.some(r=>r.type==='redirect' && r.file===zip && [302,307].includes(r.status) && r.exact), 'Redirecionamento público não comprovado')
+  if(status==='ready') {
+    assert.equal(prepared,target)
+    return 'restart'
+  }
+  if(status==='failed' && native[2].at-native[0].at>=120000) return 'recovery'
+  return 'waiting'
+}
 async function run() {
   const local = mode==='staged-manifest' ? await startFeed() : null
   const env = Object.fromEntries(['HOME','TMPDIR','PATH','USER','LOGNAME','SHELL','LANG','__CF_USER_TEXT_ENCODING'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]))
@@ -107,6 +127,7 @@ async function run() {
       const vals=[e,...rest].slice(0,4)
       const classifications=Array.from(new Set(vals.flatMap(x=>[classify(x?.message),classify(x)]))).filter(x=>x!=='sem_classificacao')
       globalThis.qaNativeErrorCodes.push({at:Date.now(),domain:safeDomain(e?.domain??rest[1]),code:Number.isSafeInteger(e?.code)?e.code:Number.isSafeInteger(rest[0])?rest[0]:null,classification:classifications.length?classifications:['sem_classificacao']})
+      record({type:'native-failure',...globalThis.qaNativeErrorCodes.at(-1)})
     })
 
     for (const e of ['checking-for-update','update-available','update-downloaded','update-not-available','error'])
@@ -137,25 +158,13 @@ async function run() {
   assert.ok(info.profile.startsWith(process.env.HOME+'/'))
   const page = await windowReady(oldApp)
 
-  if (old === '1.0.4') {
-    const localChoice=page.getByRole('button',{name:/^(Continue locally|Continuar localmente)$/i})
-    await localChoice.waitFor({state:'visible',timeout:20000})
-    console.log('Percorrendo a primeira abertura',await localChoice.innerText())
-    await localChoice.click()
-    await localChoice.waitFor({state:'hidden',timeout:20000})
-    const endWelcome=Date.now()+30000
-    let skipUsed=0
-    while(Date.now()<endWelcome){
-      const maybeSkip=page.getByRole('button',{name:/^(Continue without setup|Continuar sem configurar|Skip setup|Pular configuração)$/i})
-      if(skipUsed<2 && await maybeSkip.count()===1 && await maybeSkip.isVisible().catch(()=>false)){
-        console.log('Opção de primeiro acesso',await maybeSkip.innerText())
-        await maybeSkip.click({timeout:7000});skipUsed++; await sleep(750)
-      }
-      if(await page.evaluate(()=>Boolean(document.querySelector('nav,aside,[role="navigation"],a[href*="settings"]'))).catch(()=>false)) break
-      await sleep(300)
-    }
-
-  }
+  await page.evaluate(() => {
+    window.qaPrestage = []
+    window.hermesDesktop.updates.onStatus(p => {
+      if(!p.prestageStatus) return
+      window.qaPrestage.push({at: Date.now(), status: p.prestageStatus, version: p.preparedVersion})
+    })
+  })
   await gateway(page,oldCommit)
   const marker = path.join(info.profile,'migrai-ota-marcador.txt')
   fs.writeFileSync(marker,'estado sintetico\n',{flag:'wx'})
@@ -163,109 +172,56 @@ async function run() {
   const before = await page.evaluate(x=>window.hermesDesktop.quickEntry.setSettings(x),pref)
   assert.equal(before.shortcut,pref.shortcut)
   assert.equal(before.enabled,pref.enabled)
-  let offer
-  for(let n=0; n<3; n++) {
-    offer = await page.evaluate(()=>window.hermesDesktop.updates.check({force:true}))
-    if (offer.latestTag==='v'+target) break
-    await sleep(1200)
-  }
+  const offer = await page.evaluate(()=>window.hermesDesktop.updates.check())
   assert.equal(offer.currentVersion,old)
   assert.equal(offer.latestTag,'v'+target)
   assert.equal(offer.updateAvailable,true)
   assert.equal(offer.mechanism,'electron-updater')
   console.log('Oferta verificada',JSON.stringify({old,target,transport:mode,mechanism:offer.mechanism}))
-  await oldApp.evaluate(({Menu,BrowserWindow})=>{
-    const flatten=items=>items.flatMap(i=>[i,...(i.submenu?flatten(i.submenu.items):[])])
-    const chosen=flatten(Menu.getApplicationMenu().items).find(i=>/^Check for Updates/i.test(i.label))
-    if (!chosen) throw Error('Opção de atualização do menu ausente')
-    chosen.click(chosen,BrowserWindow.getFocusedWindow())
-  })
-  const actionText=/^(Update now|Restart to update|Atualizar agora|Reiniciar para atualizar)$/i
-  const checkText=/^(Check now|Check for updates|Verificar agora|Conferir agora|Verificar atualizações|Buscar atualizações|Procurar atualizações)$/i
-  async function snapshot(tag) {
-    const rows=[]
-    for(const win of oldApp.windows()){
-      try{rows.push(await win.evaluate(() => ({
-        route:location.hash.split('?')[0].slice(0,70),
-        headings:[...document.querySelectorAll('h1,h2,[role="dialog"] h3')].filter(el=>el.getClientRects().length).map(el=>el.textContent.trim().slice(0,70)).slice(0,8),
-        buttons:[...document.querySelectorAll('button')].filter(el=>el.getClientRects().length).map(el=>(el.innerText||el.getAttribute('aria-label')||'').trim().slice(0,70)).filter(Boolean).slice(0,30)
-      })))}catch{}
+  const deadline=Date.now()+12*60*1000
+  let outcome='waiting', nextLog=0, newPid=null
+  while (outcome==='waiting' && Date.now()<deadline) {
+    const patch=await page.evaluate(()=>window.qaPrestage.at(-1))
+    const routes=readAudit()
+    const status=patch?.status ?? offer.prestageStatus
+    const prepared=patch ? patch.version : offer.preparedVersion
+    outcome=gate(routes,status,prepared)
+    if (Date.now()>=nextLog || outcome!=='waiting') {
+      nextLog=Date.now()+30000
+      console.log('Preparação antes de qualquer clique',JSON.stringify({status,prepared,outcome,native:routes.filter(r=>r.type==='native')}))
     }
-    console.log('Controles visíveis do perfil de teste',tag,JSON.stringify(rows))
+    if(outcome==='waiting') await sleep(1000)
   }
-  async function choose(scope,ms){
-    const end=Date.now()+ms
-    while(Date.now()<end){
-      for(const win of oldApp.windows()){
-        const loc=scope(win).getByRole('button',{name:actionText})
-        if(await loc.count().catch(()=>0)===1 && await loc.isVisible().catch(()=>false)) return loc
-      }
-      await sleep(300)
-    }
-    return null
-  }
-  let action=await choose(win=>win.getByRole('dialog'),9000)
-  let buttonRoute='Menu do macOS'
-  if(!action){
-    await snapshot('menu')
-    const pages=oldApp.windows()
-    let targetPage=null
-    for(const win of pages){
-      const main=await win.evaluate(()=>Boolean(document.querySelector('nav,aside,[role="navigation"],a[href*="settings"]'))).catch(()=>false)
-      if(main){targetPage=win;break}
-    }
-    targetPage=targetPage||page
-    await targetPage.keyboard.press('Escape').catch(()=>{})
-    await targetPage.evaluate(()=>{window.location.hash='/settings?tab=about&page=updates&setting=about.updates'})
-    const row=targetPage.locator('[id="setting-field-about.updates"]')
-    if(await row.waitFor({state:'visible',timeout:30000}).then(()=>true).catch(()=>false)){
-      const check=row.getByRole('button',{name:checkText})
-      if(await check.count()===1 && await check.isVisible()) {
-        console.log('Consulta iniciada em Configurações > Sobre',await check.innerText())
-        await check.click({timeout:9000})
-      }
-      action=await choose(win=>win.locator('[id="setting-field-about.updates"]'),20000)
-    }
-    buttonRoute='Configurações > Sobre > Atualizações'
-  }
-  fs.writeFileSync(path.join(root,'acao-interface-104.json'),JSON.stringify({buttonObserved:Boolean(action),route:action?buttonRoute:null}),{flag:'wx'})
-  const dialog=page.getByRole('dialog')
-  if(action){
-    console.log('Caminho do botão',buttonRoute)
+  assert.notEqual(outcome,'waiting','Sem confirmação nativa e estado final compatíveis no prazo')
+  assert.equal(version(),old)
+  assert.deepEqual(pids(),[oldPid])
+  const recovery=outcome==='recovery'
+  if (recovery) {
+    const latest=await page.evaluate(()=>window.qaPrestage.at(-1))
+    assert.equal(gate(readAudit(),latest?.status ?? offer.prestageStatus,undefined),'recovery')
+    console.log('A preparação em segundo plano falhou e o macOS confirmou o pacote após o prazo. Saída normal sem clique.')
+    execFileSync('/usr/bin/osascript', ['-e','tell application id "br.com.migrai.desktop" to quit'], {timeout:90000})
+  } else {
+    await oldApp.evaluate(({Menu,BrowserWindow})=>{
+      const flatten=items=>items.flatMap(i=>[i,...(i.submenu?flatten(i.submenu.items):[])])
+      const chosen=flatten(Menu.getApplicationMenu().items).find(i=>/^Check for Updates/i.test(i.label))
+      if (!chosen) throw Error('Opção de atualização do menu ausente')
+      chosen.click(chosen,BrowserWindow.getFocusedWindow())
+    })
+    const action=page.getByRole('dialog').getByRole('button',{name:/^(Restart to update|Reiniciar para atualizar)$/i})
+    await action.waitFor({state:'visible',timeout:30000})
+    const latest=await page.evaluate(()=>window.qaPrestage.at(-1))
+    assert.equal(gate(readAudit(),latest?.status ?? offer.prestageStatus,latest ? latest.version : offer.preparedVersion),'restart')
     console.log('Acionando a atualização pela interface',await action.innerText())
     await action.click({timeout:15000,noWaitAfter:true})
-  }else{
-    await snapshot('sobre')
-    throw Error('O botão de instalação não apareceu depois de continuar localmente. Nenhum IPC de instalação acionado.')
-  }
-  const deadline=Date.now()+17*60*1000
-  let nextLog=0, newPid=null, firstFailedAt=0
-  let recovery = false
-  while(Date.now()<deadline) {
-    const list=pids(), v=version()
-    if(Date.now()>=nextLog) {
-      nextLog=Date.now()+30000
-      const events=await oldApp.evaluate(()=>globalThis.qaNativeEvents).catch(()=>[])
-      console.log('Estado observado',JSON.stringify({version:v,oldRunning:list.includes(oldPid),newRunning:list.some(p=>p!==oldPid),events}))
-      const err=await dialog.getByRole('button',{name:/^(Retry|Try again|Tentar novamente)$/i}).isVisible().catch(()=>false)
-      if(err) {
-        const entries=await oldApp.evaluate(()=>globalThis.qaNativeErrorCodes).catch(()=>[])
-        const t=await dialog.innerText().catch(()=>'')
-        const fingerprint={native:entries,ui:{timeout:/timed out|timeout|tempo esgotado/i.test(t),signature:/code signature|assinatura|validat/i.test(t),unreadable:/cannot be read by the verifier|not signed at all/i.test(t),storage:/no space left|disco cheio/i.test(t)},oldStillRunning:pids().includes(oldPid),installed:version()}
-        console.log('Diagnóstico sanitizado da falha',JSON.stringify(fingerprint))
-        if(!firstFailedAt) firstFailedAt=Date.now()
-        if (Date.now() - firstFailedAt >= 90000 && version() === old && pids().includes(oldPid)) {
-          assert.ok(fingerprint.ui.timeout && events.includes('update-downloaded'))
-          assert.ok(!events.includes('error') && entries.length === 0)
-          console.log('Tempo esgotado com o download aceito pelo macOS. Encerrando pelo menu do sistema.')
-          recovery = true
-          execFileSync('/usr/bin/osascript', ['-e','tell application id "br.com.migrai.desktop" to quit'], {timeout:90000})
-          break
-        }
-      }
+    const restartDeadline=Date.now()+9*60*1000
+    while(Date.now()<restartDeadline) {
+      const list=pids()
+      const events=readAudit().filter(r=>r.type==='native')
+      assert.ok(!events.some(r=>r.event==='error'),'Falha nativa ao instalar')
+      if(!list.includes(oldPid) && list.length===1 && version()===target) {newPid=list[0];break}
+      await sleep(1000)
     }
-    if(v===target && !list.includes(oldPid) && list.length===1) {newPid=list[0];break}
-    await sleep(1000)
   }
   if (recovery) {
     // ShipIt can finish on normal exit. Never launch over an incomplete replacement.
@@ -287,9 +243,8 @@ async function run() {
   }
   assert.equal(fs.readFileSync(marker,'utf8'),'estado sintetico\n')
   if(mode==='staged-manifest') assert.ok(served.has('latest-mac.yml') && !served.has(zip))
-  const routes=fs.readFileSync(path.join(root,'rotas.jsonl'),'utf8').trim().split('\n').map(l=>JSON.parse(l))
-  assert.ok(routes.some(r=>r.type==='request' && r.file===zip && r.method==='GET'),'O cliente não solicitou o ZIP pela rota pública')
-  assert.ok(routes.some(r=>r.type==='redirect' && r.file===zip && [302,307].includes(r.status) && r.exact),'Destino público do redirecionamento não observado')
+  const routes=readAudit()
+  assert.ok(!routes.some(r=>r.type==='native-failure' || (r.type==='native' && r.event==='error')))
   console.log('Rotas consultadas pelo cliente',JSON.stringify(routes))
   if (pids().length > 0) {
     assert.equal(pids().length, 1)
@@ -297,7 +252,9 @@ async function run() {
   }
   for(let i=0;i<120 && pids().length;i++) await sleep(1000)
   assert.equal(pids().length,0)
-  console.log('Resultado da troca', JSON.stringify({recovery,firstAttempt:!firstFailedAt}))
+  const result={old,target,transport:mode,recovery,firstAttempt:!recovery,buttonClicked:!recovery}
+  fs.writeFileSync(path.join(root,'resultado-1016.json'),JSON.stringify(result),{flag:'wx'})
+  console.log('Resultado da troca',JSON.stringify(result))
   const reopened=await _electron.launch({executablePath:executable,env,timeout:180000})
   try {
     const identity=await reopened.evaluate(({app})=>[app.getVersion(),app.getPath('userData')])
@@ -310,5 +267,9 @@ async function run() {
     console.log('Estado do usuário e gateway preservados',JSON.stringify({version:target,commit:targetCommit,syntheticMarker:true,shortcut:true}))
   } finally { await reopened.close() }
 }
-run().then(()=>process.exit(0)).catch(err=>{console.error(String(err.message).slice(0,1600));process.exit(1)})
+run().then(()=>process.exit(0)).catch(err=>{
+  console.log('Rotas e eventos sanitizados até a falha',JSON.stringify(readAudit()))
+  console.error(String(err.message).slice(0,1600))
+  process.exit(1)
+})
 

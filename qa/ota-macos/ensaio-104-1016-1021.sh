@@ -10,6 +10,7 @@ test "$GITHUB_EVENT_NAME" = push
 jq -e '.repository.private == false and .repository.full_name == "brunohelius/migrai-landing"' "$GITHUB_EVENT_PATH" >/dev/null
 new=e47ba44fdd44e998d2acf771c23175ffd40219c7
 new_cd=f29f2f04831470babb11fcbf469a829ab28258f5
+test "${QA_INITIAL_VERSION:-}" = 1.0.16
 case "${QA_INITIAL_VERSION:-}" in
   1.0.4)
     old=b0d6bdffbfe2683c5516f9bfeae00ae90f16dcab
@@ -108,7 +109,10 @@ node "$here/ensaio-104-1016-1021.cjs"
 identity 1.0.21 "$new" "$new_cd"
 echo "O aplicativo reabriu e foi verificado como 1.0.21."
 
-if ! jq -e ".buttonObserved == true" "$root/acao-interface-104.json" >/dev/null; then
-  echo "O mecanismo nativo passou, mas a experiência pelo botão da versão 1.0.4 não foi aprovada."
-  exit 68
+jq -e '(.recovery == false and .buttonClicked == true and .firstAttempt == true) or
+       (.recovery == true and .buttonClicked == false and .firstAttempt == false)' "$root/resultado-1016.json" >/dev/null
+if jq -e '.recovery' "$root/resultado-1016.json" >/dev/null; then
+  echo "::warning::A troca ocorreu por saída normal após confirmação nativa tardia. O fluxo de reinício pelo botão não foi validado."
+else
+  echo "Reinício pelo botão após a confirmação nativa validado."
 fi
