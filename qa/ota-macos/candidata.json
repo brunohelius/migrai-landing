@@ -1,0 +1,18 @@
+{
+  "releaseId": 476193189,
+  "commit": "a65a0164658fcab0a0c50b496abf12f7e0100442",
+  "cdhash": "9226817871da2a816e1dc29855e4e0ab852685ce",
+  "assets": {
+    "Migrai-1.0.18-mac-arm64.zip": {
+      "id": 858961448,
+      "size": 934650419,
+      "sha256": "0b2e5c1ab041dc6a37c9b2ea203825c11019cdcaaf370ddac128c3a26b99856d"
+    },
+    "Migrai-1.0.18-mac-arm64.zip.blockmap": {
+      "id": 858969511,
+      "size": 936601,
+      "sha256": "fea95a1494c0f15401c49d10a99217fc07ee2142eb550e2089c42ead51842886"
+    }
+  },
+  "verifiedUtc": "2026-12-10T06:16:26.000431+00:00"
+}

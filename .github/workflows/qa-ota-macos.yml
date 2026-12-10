@@ -5,15 +5,24 @@ on:
 permissions:
   contents: read
 jobs:
-  custodia:
+  atualizar:
+    strategy:
+      fail-fast: false
+      matrix:
+        anterior: ['1.0.4', '1.0.16', '1.0.17']
     environment: qa-atualizacao-macos-1018
-    runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    runs-on: macos-15
+    timeout-minutes: 42
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Conferir a integridade do arquivo em custódia
+      - name: Receber os arquivos em custódia e conferir tamanho e SHA-256
         env:
+          QA_INITIAL_VERSION: ${{ matrix.anterior }}
           MIGRAI_QA_RELEASE_URLS: ${{ secrets.MIGRAI_QA_RELEASE_URLS }}
-        run: python3 -I qa/ota-macos/baixar.py smoke
+        run: python3 -I qa/ota-macos/baixar.py
+      - name: Verificar assinatura, atualizar e reabrir o perfil
+        env:
+          QA_INITIAL_VERSION: ${{ matrix.anterior }}
+        run: bash qa/ota-macos/qualificar.sh
