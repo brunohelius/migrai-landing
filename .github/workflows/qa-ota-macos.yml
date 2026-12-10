@@ -6,16 +6,14 @@ permissions:
   contents: read
 jobs:
   custodia:
+    environment: qa-atualizacao-macos-1018
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
-      - name: Conferir a leitura de um blockmap em custódia
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Conferir a integridade do arquivo em custódia
         env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          asset="$RUNNER_TEMP/zip.blockmap"
-          gh api -H 'Accept: application/octet-stream' repos/brunohelius/migrai-landing/releases/assets/858612232 > "$asset"
-          test "$(stat -c %s "$asset")" = 944285
-          echo "2320b0415bc6526236c96a8673b3b2fcced4d980569704b6e5437f012416bef2  $asset" | sha256sum --check
+          MIGRAI_QA_RELEASE_URLS: ${{ secrets.MIGRAI_QA_RELEASE_URLS }}
+        run: python3 -I qa/ota-macos/baixar.py smoke
