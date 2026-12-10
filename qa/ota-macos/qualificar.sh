@@ -9,7 +9,7 @@ case "${QA_INITIAL_VERSION:-}" in
     previous_source=b0d6bdffbfe2683c5516f9bfeae00ae90f16dcab
     previous_cdhash='' ;;
   1.0.16)
-    previous_hash=add94d24531b3d92344eb624e48ccc29e7263625beb0378998855374154547f9
+    previous_hash=b03897d1d93addb2014180aba4ba7add7c533708875804c609808720a534f560
     previous_source=ffa6e5359f796ed92fa61d526e8e11094fb8b119
     previous_cdhash=4b4764e6c84db0cc3a2728aaf0847ad73c543b30 ;;
   *) exit 1 ;;
@@ -42,17 +42,20 @@ check_identity() {
 }
 receipt="$here/candidata.json"
 jq -e '.releaseId==476259014 and .commit=="64fdf4661fd9df1c37e89094eb1ba838082a3381"' "$receipt" > /dev/null
-if [ "$QA_INITIAL_VERSION" = 1.0.4 ]; then
-  curl -fsSL --retry 2 https://desktop.apps.migrai.com.br/updates/darwin/arm64/Migrai-1.0.4-mac-arm64.zip -o "$root/old.zip"
-elif [ "$QA_INITIAL_VERSION" = 1.0.16 ]; then
-  curl -fsSL --retry 2 https://github.com/brunohelius/migrai-landing/releases/download/desktop-v1.0.16/Migrai-1.0.16-mac-arm64.zip -o "$root/old.zip"
-else
-  exit 1
-fi
-echo "$previous_hash  $root/old.zip" | shasum -a 256 -c -
-ditto -x -k "$root/old.zip" "$root/Applications"
+test "$QA_INITIAL_VERSION" = 1.0.16
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 https://migrai.com.br/downloads/arquivos/Migrai-1.0.16-mac-arm64.dmg -o "$root/old.dmg"
+echo "$previous_hash  $root/old.dmg" | shasum -a 256 -c -
+codesign --verify --strict "$root/old.dmg"
+xcrun stapler validate "$root/old.dmg"
+spctl --assess --type open --context context:primary-signature -vv "$root/old.dmg"
+mkdir "$root/image"
+hdiutil attach -readonly -nobrowse -mountpoint "$root/image" "$root/old.dmg"
+test -d "$root/image/MIGRAI Desktop.app" && test ! -L "$root/image/MIGRAI Desktop.app"
+ditto "$root/image/MIGRAI Desktop.app" "$root/Applications/MIGRAI Desktop.app"
+hdiutil detach "$root/image"
 sudo -n mv "$root/Applications/MIGRAI Desktop.app" "$app"
-rm "$root/old.zip"
+rm "$root/old.dmg"
+echo 'Aplicativo de origem copiado do instalador público .16'
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 check_identity "$QA_INITIAL_VERSION" "$previous_source" "$previous_cdhash"
 for name in "$archive" "$archive.blockmap"; do
@@ -77,6 +80,7 @@ tar -xzf "$root/driver.tgz" -C "$root/driver"
 if ! node "$here/qualificar.cjs"; then
   echo 'Diagnóstico de leitura do pacote. A instalação não está aprovada.'
   df -h "$RUNNER_TEMP"
+  /usr/bin/log show --last 5m --style compact --predicate '(process == "MIGRAI Desktop" OR process == "ShipIt" OR process == "syspolicyd" OR process == "trustd") AND (eventMessage CONTAINS[c] "signature" OR eventMessage CONTAINS[c] "verify" OR eventMessage CONTAINS[c] "validation" OR eventMessage CONTAINS[c] "resource")' 2>/dev/null | grep -Eo -- '-67[0-9]{3}|errSec[A-Za-z]+|NS(OSStatus|Cocoa|POSIX)ErrorDomain [0-9-]+|Code=[0-9-]+' | sort | uniq -c | tail -20 || true
   for copy in "$HOME/Library/Caches/br.com.migrai.desktop.ShipIt"/update.*/"MIGRAI Desktop.app"; do
     if [[ -d "$copy" && ! -L "$copy" ]]; then
       stat -f '%Sp %N' "$copy" "$copy/Contents" "$copy/Contents/Resources/app-update.yml" || true
