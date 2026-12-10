@@ -1,0 +1,25 @@
+name: Atualização pelo feed de produção e pelas rotas públicas do MIGRAI Desktop de 1.0.19 para 1.0.21
+on:
+  push:
+    branches: [codex/qa-ota-macos-1019-1021-producao]
+    paths:
+      - .github/workflows/qa-ota-macos-1019-1021-producao.yml
+      - qa/ota-macos/**
+permissions: {}
+jobs:
+  atualizar:
+    if: github.repository == 'brunohelius/migrai-landing' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 42
+    steps:
+      - name: Obter a revisão pública do ensaio
+        run: |
+          set -eu
+          git init -q .
+          git fetch -q --no-tags --depth=1 https://github.com/brunohelius/migrai-landing.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Verificar a instalação nativa e a reabertura
+        env:
+          QA_RUNNER_ENV: ${{ runner.environment }}
+        run: bash qa/ota-macos/ensaio-1019-1021-rotas.sh
