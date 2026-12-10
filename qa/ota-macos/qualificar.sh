@@ -93,7 +93,13 @@ YAML
 curl -fsSL --retry 2 https://registry.npmjs.org/playwright-core/-/playwright-core-1.64.0.tgz -o "$root/driver.tgz"
 test "$(openssl dgst -sha512 -binary "$root/driver.tgz" | openssl base64 -A)" = 'T9r+MZkTECl2+oUcZ26YgZzTrYidTsIhYYkJix+6iDOymOb1FB2RLLSOxRGnZGv5DStt+aduIVbt+E8WygXYpg=='
 tar -xzf "$root/driver.tgz" -C "$root/driver"
-if ! node "$here/qualificar.cjs"; then
+qa_result=0
+node "$here/qualificar.cjs" || qa_result=$?
+if [[ "$qa_result" == 42 ]]; then
+  echo 'A versão anterior abriu novamente após o ShipIt esgotar as tentativas.'
+  exit 42
+fi
+if [[ "$qa_result" != 0 ]]; then
   echo 'Diagnóstico de leitura do pacote. A instalação não está aprovada.'
   df -h "$RUNNER_TEMP"
   /usr/bin/log show --last 5m --style compact --predicate '(process == "MIGRAI Desktop" OR process == "ShipIt" OR process == "syspolicyd" OR process == "trustd") AND (eventMessage CONTAINS[c] "signature" OR eventMessage CONTAINS[c] "verify" OR eventMessage CONTAINS[c] "validation" OR eventMessage CONTAINS[c] "resource")' 2>/dev/null | grep -Eo -- '-67[0-9]{3}|errSec[A-Za-z]+|NS(OSStatus|Cocoa|POSIX)ErrorDomain [0-9-]+|Code=[0-9-]+' | sort | uniq -c | tail -20 || true

@@ -53,13 +53,14 @@ const feed = http.createServer((req, res) => {
 let filesystemTrace
 function startFilesystemTrace(pid) {
   assert.ok(Number.isInteger(pid) && pid > 1)
-  const child = spawn('/usr/bin/sudo', ['-n', '/usr/bin/fs_usage', '-w', '-f', 'filesys', '-t', '1180', String(pid)],
+  const child = spawn('/usr/bin/sudo', ['-n', '/usr/bin/fs_usage', '-w', '-f', 'filesys', '-t', '1180', String(pid), 'ShipIt'],
     { stdio: ['ignore', 'pipe', 'pipe'] })
   let pending = ''
   let available = true
   let cacheOperations = 0
   const failuresBeforeCleanup = new Set()
   const readsOfSignature = []
+  const cacheRemovals = []
   let cleanupStarted = false
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => {
@@ -69,11 +70,16 @@ function startFilesystemTrace(pid) {
       const pathMatch = line.match(/br\.com\.migrai\.desktop\.ShipIt\/(update\.[a-zA-Z0-9]+\/.*?)\s+\d+\.\d+/)
       if (!pathMatch) continue
       ++cacheOperations
-      const [at, operation] = line.trim().split(/\s+/, 2)
+      const columns = line.trim().split(/\s+/)
+      const [at, operation] = columns
+      const actor = columns.at(-1)?.match(/^(?:MIGRAI Desktop|Desktop|ShipIt)\.(\d+)$/)?.[1] || null
       const resource = pathMatch[1].split('/').slice(1).join('/')
-      if ((operation === 'unlink' || operation === 'rmdir') && resource.startsWith('MIGRAI Desktop.app')) cleanupStarted = true
       const error = line.match(/\[\s*(\d+)\s*\]|Err#(\d+)\b|\b(EACCES|ENOENT|EPERM|EIO|EMFILE|ENOTDIR|ENOSPC)\b/)
       const errno = error?.[1] || error?.[2] || error?.[3] || null
+      if ((operation === 'unlink' || operation === 'rmdir') && resource.startsWith('MIGRAI Desktop.app')) {
+        cleanupStarted = true
+        if (errno === null && cacheRemovals.length < 24) cacheRemovals.push({at,actor,operation,resource:resource.slice(0,140)})
+      }
       if (!cleanupStarted && errno && failuresBeforeCleanup.size < 30) {
         failuresBeforeCleanup.add(JSON.stringify({ operation, errno, resource: resource.slice(0, 140) }))
       }
@@ -87,7 +93,7 @@ function startFilesystemTrace(pid) {
   return {
     report() {
       console.log('Operações de arquivo do atualizador', JSON.stringify({available, cacheOperations, cleanupStarted,
-        failuresBeforeCleanup: [...failuresBeforeCleanup].map(line => JSON.parse(line)), readsOfSignature}))
+        failuresBeforeCleanup: [...failuresBeforeCleanup].map(line => JSON.parse(line)), readsOfSignature, cacheRemovals}))
     },
     stop() { if (child.exitCode === null) child.kill('SIGTERM') }
   }
@@ -136,6 +142,25 @@ function observeUpdateCache() {
       history => history.map(({at,snapshot}) => ({at,files:JSON.parse(snapshot)}))))) },
     stop() { clearInterval(timer) }
   }
+}
+
+function readShipItLog() {
+  const home = process.env.HOME
+  const directory = path.join(home, 'Library/Caches/br.com.migrai.desktop.ShipIt')
+  const records = []
+  for (const file of ['ShipIt_stdout.log', 'ShipIt_stderr.log']) {
+    const full = path.join(directory,file)
+    if (!fs.existsSync(full) || !fs.lstatSync(full).isFile()) continue
+    const logfile = fs.readFileSync(full, 'utf8').slice(-256 * 1024)
+    for (const line of logfile.split('\n')) {
+      if (!/install|signature|quarantine|error|fail|permission|copy|move|rename|denied|attempt|launch/i.test(line)) continue
+      const sanitized = line.replaceAll(home, '<runner>')
+        .replace(/https?:\/\/[^\s]+/g, '<url>')
+        .replace(/\b(?:Authorization|token|password|secret)\b[^,]*/ig, '<redacted>')
+      records.push({file,text:sanitized.slice(0,1400)})
+    }
+  }
+  return records
 }
 
 function runningAppPids() {
@@ -360,12 +385,20 @@ async function run() {
   })
   await page.evaluate(() => window.hermesDesktop.updates.onProgress?.(ev => window.migraiRecordUpdateProgress(ev.stage)))
   let applyError
+  let handedOffAt = null
   let attempts = 0
   function clickUpdate() {
     attempts++
     console.log('Tentativa pelo aplicativo', attempts)
     void page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
-    console.log('Handoff', JSON.stringify({ok:result?.ok, handedOff:result?.handedOff,
+    if (result?.handedOff) {
+      handedOffAt = Date.now()
+      cacheObservation.report()
+      void app.evaluate(() => globalThis.qaNativeChecks).then(checks => {
+        console.log('Chamadas nativas antes da troca', JSON.stringify(checks))
+      }).catch(() => {})
+    }
+    console.log('Handoff', JSON.stringify({at:Date.now(),ok:result?.ok, handedOff:result?.handedOff,
       mechanism:result?.mechanism, message:result?.message?.slice(0,200)}))
     if (result?.ok === false) applyError = new Error('Atualização recusada: ' + (result.message || result.error))
   }).catch(error => {
@@ -408,6 +441,18 @@ async function run() {
     if (!pids.includes(oldPid) && pids.length && served.has(archive)) {
       const version = execFileSync('/usr/libexec/PlistBuddy', ['-c','Print CFBundleShortVersionString',
         path.join(bundle, 'Contents/Info.plist')], {encoding:'utf8'}).trim()
+      if (handedOffAt && version === initialVersion) {
+        const logs = readShipItLog()
+        if (logs.some(({text}) => /Too many attempts to install/i.test(text))) {
+          console.log('Rollback confirmado',JSON.stringify({handedOffAt,observedAt:Date.now(),version,oldPid,newPids:pids}))
+          for (const record of logs.slice(0,90)) console.log('ShipIt diagnóstico',JSON.stringify(record))
+          filesystemTrace.report()
+          cacheObservation.report()
+          const failure = new Error('O ShipIt esgotou as tentativas e relançou a versão anterior.')
+          failure.exitStatus = 42
+          throw failure
+        }
+      }
       if (version === finalVersion) {
         assert.equal(fs.readFileSync(marker,'utf8'), 'persistir entre versões\n')
         await confirmProfile(env, info.profile, desired)
@@ -428,5 +473,5 @@ function finish(code) {
 run().then(() => finish(0)).catch(error => {
   console.error(error.message)
   console.error(String(error.stack).split('\n').filter(line => line.includes('qualificar.cjs:')).join('\n'))
-  finish(1)
+  finish(error.exitStatus === 42 ? 42 : 1)
 })
