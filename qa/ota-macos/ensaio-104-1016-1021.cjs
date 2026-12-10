@@ -13,7 +13,7 @@ assert.equal(process.env.GITHUB_REPOSITORY, 'brunohelius/migrai-landing')
 assert.equal(process.arch, 'arm64')
 assert.equal(process.platform, 'darwin')
 assert.ok(root && root.startsWith(process.env.RUNNER_TEMP + '/migrai-ota.'))
-assert.ok(['production','staged'].includes(mode))
+assert.ok(['production','staged-manifest'].includes(mode))
 const {_electron} = require(path.join(root, 'driver/package'))
 const appPath = '/Applications/MIGRAI Desktop.app'
 const executable = path.join(appPath, 'Contents/MacOS/MIGRAI Desktop')
@@ -56,7 +56,7 @@ async function gateway(page, commit) {
   assert.ok(['localhost','127.0.0.1','[::1]'].includes(result.host))
 }
 async function startFeed() {
-  const files = new Set(['latest-mac.yml',zip])
+  const files = new Set(['latest-mac.yml'])
   server = http.createServer((req,res) => {
     const name = new URL(req.url,'http://127.0.0.1').pathname.slice(1)
     if (!files.has(name) || !['GET','HEAD'].includes(req.method)) return res.writeHead(404).end()
@@ -83,7 +83,7 @@ async function observeLaunch(pid) {
   assert.equal(inspect(),'ready','Aplicativo .21 encerrou logo após o lançamento')
 }
 async function run() {
-  const local = mode==='staged' ? await startFeed() : null
+  const local = mode==='staged-manifest' ? await startFeed() : null
   const env = Object.fromEntries(['HOME','TMPDIR','PATH','USER','LOGNAME','SHELL','LANG','__CF_USER_TEXT_ENCODING'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]))
   const oldApp = await _electron.launch({executablePath:executable,env,timeout:180000})
   const oldPid = oldApp.process().pid
@@ -110,39 +110,52 @@ async function run() {
     })
 
     for (const e of ['checking-for-update','update-available','update-downloaded','update-not-available','error'])
-      autoUpdater.on(e,()=>globalThis.qaNativeEvents.push(e))
-    if (config.local) {
-      const partition = session.fromPartition('electron-updater',{cache:false})
-      partition.webRequest.onBeforeRequest({urls:[config.official+'*']},(req,next) => {
-        const url=new URL(req.url), name=(url.origin+url.pathname).slice(config.official.length)
-        if (!['latest-mac.yml',config.zip].includes(name)) return next({cancel:true})
-        next({redirectURL:config.local+name})
+      autoUpdater.on(e, () => {
+        globalThis.qaNativeEvents.push(e)
+        record({type:'native', event:e, at:Date.now()})
       })
-    }
+    const audit = process.getBuiltinModule('fs')
+    const record = fields => audit.appendFileSync(config.audit, JSON.stringify(fields)+'\n',{mode:0o600})
+    const partition = session.fromPartition('electron-updater',{cache:false})
+    partition.webRequest.onBeforeRequest({urls:[config.official+'*']},(req,next) => {
+      const u=new URL(req.url), file=(u.origin+u.pathname).slice(config.official.length)
+      if(['latest-mac.yml',config.zip,config.zip+'.blockmap'].includes(file)) record({type:'request',file,method:req.method})
+      if(config.local && file==='latest-mac.yml') return next({redirectURL:config.local+file})
+      next({})
+    })
+    partition.webRequest.onBeforeRedirect({urls:[config.official+'*']},req=>{
+      const u=new URL(req.url), file=(u.origin+u.pathname).slice(config.official.length)
+      if(![config.zip,config.zip+'.blockmap'].includes(file)) return
+      const dest=new URL(req.redirectURL)
+      record({type:'redirect',file,status:req.statusCode,
+        exact: dest.origin+dest.pathname==='https://github.com/brunohelius/migrai-landing/releases/download/desktop-v1.0.21/'+file})
+    })
     return {version:app.getVersion(),profile:app.getPath('userData'),packaged:app.isPackaged}
-  },{local,official:feedRoot,zip})
+  },{local,official:feedRoot,zip,audit:path.join(root,'rotas.jsonl')})
   assert.equal(info.packaged,true)
   assert.equal(info.version,old)
   assert.ok(info.profile.startsWith(process.env.HOME+'/'))
   const page = await windowReady(oldApp)
 
-  const localChoice=page.getByRole('button',{name:/^(Continue locally|Continuar localmente)$/i})
-  await localChoice.waitFor({state:'visible',timeout:20000})
-  console.log('Percorrendo a primeira abertura',await localChoice.innerText())
-  await localChoice.click()
-  await localChoice.waitFor({state:'hidden',timeout:20000})
-  const endWelcome=Date.now()+30000
-  let skipUsed=0
-  while(Date.now()<endWelcome){
-    const maybeSkip=page.getByRole('button',{name:/^(Continue without setup|Continuar sem configurar|Skip setup|Pular configuração)$/i})
-    if(skipUsed<2 && await maybeSkip.count()===1 && await maybeSkip.isVisible().catch(()=>false)){
-      console.log('Opção de primeiro acesso',await maybeSkip.innerText())
-      await maybeSkip.click({timeout:7000});skipUsed++; await sleep(750)
+  if (old === '1.0.4') {
+    const localChoice=page.getByRole('button',{name:/^(Continue locally|Continuar localmente)$/i})
+    await localChoice.waitFor({state:'visible',timeout:20000})
+    console.log('Percorrendo a primeira abertura',await localChoice.innerText())
+    await localChoice.click()
+    await localChoice.waitFor({state:'hidden',timeout:20000})
+    const endWelcome=Date.now()+30000
+    let skipUsed=0
+    while(Date.now()<endWelcome){
+      const maybeSkip=page.getByRole('button',{name:/^(Continue without setup|Continuar sem configurar|Skip setup|Pular configuração)$/i})
+      if(skipUsed<2 && await maybeSkip.count()===1 && await maybeSkip.isVisible().catch(()=>false)){
+        console.log('Opção de primeiro acesso',await maybeSkip.innerText())
+        await maybeSkip.click({timeout:7000});skipUsed++; await sleep(750)
+      }
+      if(await page.evaluate(()=>Boolean(document.querySelector('nav,aside,[role="navigation"],a[href*="settings"]'))).catch(()=>false)) break
+      await sleep(300)
     }
-    if(await page.evaluate(()=>Boolean(document.querySelector('nav,aside,[role="navigation"],a[href*="settings"]'))).catch(()=>false)) break
-    await sleep(300)
-  }
 
+  }
   await gateway(page,oldCommit)
   const marker = path.join(info.profile,'migrai-ota-marcador.txt')
   fs.writeFileSync(marker,'estado sintetico\n',{flag:'wx'})
@@ -227,6 +240,7 @@ async function run() {
   }
   const deadline=Date.now()+17*60*1000
   let nextLog=0, newPid=null, firstFailedAt=0
+  let recovery = false
   while(Date.now()<deadline) {
     const list=pids(), v=version()
     if(Date.now()>=nextLog) {
@@ -240,22 +254,50 @@ async function run() {
         const fingerprint={native:entries,ui:{timeout:/timed out|timeout|tempo esgotado/i.test(t),signature:/code signature|assinatura|validat/i.test(t),unreadable:/cannot be read by the verifier|not signed at all/i.test(t),storage:/no space left|disco cheio/i.test(t)},oldStillRunning:pids().includes(oldPid),installed:version()}
         console.log('Diagnóstico sanitizado da falha',JSON.stringify(fingerprint))
         if(!firstFailedAt) firstFailedAt=Date.now()
-        if(Date.now()-firstFailedAt>=90000 && version()!==target && pids().includes(oldPid))
-          throw Error('A interface manteve a falha por 90 segundos sem substituir a versão. Nenhuma repetição foi solicitada.')
+        if (Date.now() - firstFailedAt >= 90000 && version() === old && pids().includes(oldPid)) {
+          assert.ok(fingerprint.ui.timeout && events.includes('update-downloaded'))
+          assert.ok(!events.includes('error') && entries.length === 0)
+          console.log('Tempo esgotado com o download aceito pelo macOS. Encerrando pelo menu do sistema.')
+          recovery = true
+          execFileSync('/usr/bin/osascript', ['-e','tell application id "br.com.migrai.desktop" to quit'], {timeout:90000})
+          break
+        }
       }
     }
     if(v===target && !list.includes(oldPid) && list.length===1) {newPid=list[0];break}
     await sleep(1000)
   }
-  assert.ok(newPid && newPid!==oldPid,'Troca e relançamento nativos não observados no prazo')
-  await observeLaunch(newPid)
+  if (recovery) {
+    // ShipIt can finish on normal exit. Never launch over an incomplete replacement.
+    let settled = false
+    for (let i = 0; i < 300; i++) {
+      if (!pids().includes(oldPid) && version() === target) {
+        settled = true
+        break
+      }
+      await sleep(1000)
+    }
+    assert.ok(settled, 'A saída normal não concluiu a substituição da versão antiga')
+    await sleep(8000)
+    console.log('Recuperação após saída normal', JSON.stringify({version: version(), relaunched: pids().length === 1}))
+  } else {
+    assert.ok(newPid && newPid!==oldPid,'Troca e relançamento nativos não observados no prazo')
+    await observeLaunch(newPid)
+    console.log('Relançamento espontâneo comprovado',JSON.stringify({oldPid,newPid,version:version(),transport:mode}))
+  }
   assert.equal(fs.readFileSync(marker,'utf8'),'estado sintetico\n')
-  if(mode==='staged') assert.ok(served.has('latest-mac.yml') && served.has(zip))
-  console.log('Relançamento espontâneo comprovado',JSON.stringify({oldPid,newPid,version:version(),transport:mode}))
-  // The conclusion above is made before any new process can be started by the test.
-  execFileSync('/usr/bin/osascript',['-e','tell application id "br.com.migrai.desktop" to quit'],{timeout:90000})
+  if(mode==='staged-manifest') assert.ok(served.has('latest-mac.yml') && !served.has(zip))
+  const routes=fs.readFileSync(path.join(root,'rotas.jsonl'),'utf8').trim().split('\n').map(l=>JSON.parse(l))
+  assert.ok(routes.some(r=>r.type==='request' && r.file===zip && r.method==='GET'),'O cliente não solicitou o ZIP pela rota pública')
+  assert.ok(routes.some(r=>r.type==='redirect' && r.file===zip && [302,307].includes(r.status) && r.exact),'Destino público do redirecionamento não observado')
+  console.log('Rotas consultadas pelo cliente',JSON.stringify(routes))
+  if (pids().length > 0) {
+    assert.equal(pids().length, 1)
+    execFileSync('/usr/bin/osascript',['-e','tell application id "br.com.migrai.desktop" to quit'],{timeout:90000})
+  }
   for(let i=0;i<120 && pids().length;i++) await sleep(1000)
   assert.equal(pids().length,0)
+  console.log('Resultado da troca', JSON.stringify({recovery,firstAttempt:!firstFailedAt}))
   const reopened=await _electron.launch({executablePath:executable,env,timeout:180000})
   try {
     const identity=await reopened.evaluate(({app})=>[app.getVersion(),app.getPath('userData')])

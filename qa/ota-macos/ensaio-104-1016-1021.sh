@@ -31,9 +31,6 @@ export QA_ROOT="$root"
 app='/Applications/MIGRAI Desktop.app'
 test ! -e "$app" && test ! -L "$app"
 test "$(df -k "$RUNNER_TEMP"|awk 'NR==2{print $4}')" -ge 9437184
-base=https://github.com/brunohelius/migrai-landing/releases/download
-zip=Migrai-1.0.21-mac-arm64.zip
-new_url="$base/desktop-v1.0.21/$zip"
 public_url=https://desktop.apps.migrai.com.br/updates/darwin/arm64/latest-mac.yml
 download() { curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 25 --speed-limit 16384 --speed-time 60 --max-time 900 "$1" -o "$2"; }
 hash() { echo "$1  $2" | shasum -a 256 -c -; }
@@ -93,19 +90,15 @@ test -d "$root/Applications/MIGRAI Desktop.app" && test ! -L "$root/Applications
 sudo -n mv "$root/Applications/MIGRAI Desktop.app" "$app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 identity "$QA_INITIAL_VERSION" "$old" "$old_cd"
-hash 8a5ee4cafdc59eae2e5f07781c13f38b4ed1eeb89e94fa29719294b68fb2d107 "$here/latest-1.0.21.yml"
+hash ac3179653402b05714b5607f95629e01b84b356cf2e7b994cb38831e60d6464b "$here/latest-1.0.21.yml"
 # Probe the published descriptor without ever writing to it.
 # A different stable version means only this disposable client's feed is staged.
 curl -fsSL --proto '=https' --proto-redir '=https' --max-time 30 --max-filesize 16384 "$public_url" -o "$root/observed.yml" || :
 if test -f "$root/observed.yml" && cmp -s "$here/latest-1.0.21.yml" "$root/observed.yml"; then
   export QA_FEED_MODE=production
 else
-  export QA_FEED_MODE=staged
+  export QA_FEED_MODE=staged-manifest
 fi
-# Both runs require the real public releases. A private asset cannot qualify.
-download "$new_url" "$root/feed/$zip"
-hash e7ed10fb8fe76da5c8284ea174c47ef464d61f84e6d63a3fc83b82941a950267 "$root/feed/$zip"
-test "$(stat -f %z "$root/feed/$zip")" = 934698601
 cp "$here/latest-1.0.21.yml" "$root/feed/latest-mac.yml"
 download 'https://registry.npmjs.org/playwright-core/-/playwright-core-1.64.0.tgz' "$root/driver.tgz"
 test "$(openssl dgst -sha512 -binary "$root/driver.tgz" |openssl base64 -A)" = 'T9r+MZkTECl2+oUcZ26YgZzTrYidTsIhYYkJix+6iDOymOb1FB2RLLSOxRGnZGv5DStt+aduIVbt+E8WygXYpg=='
