@@ -201,6 +201,11 @@ async function run() {
   const oldPid = app.process().pid
   const info = await app.evaluate(({ app, session, autoUpdater }, cfg) => {
     globalThis.qaVerifiedBySystem = false
+    globalThis.qaUpdateErrors = []
+    autoUpdater.on('error', (error) => {
+      const onlyCode = value => typeof value === 'number' || (typeof value === 'string' && /^[A-Z_a-z0-9.-]{1,50}$/.test(value)) ? value : null
+      globalThis.qaUpdateErrors.push({ code: onlyCode(error.code), domain: onlyCode(error.domain) })
+    })
     autoUpdater.once('update-downloaded', () => { globalThis.qaVerifiedBySystem = true })
     const expected = cfg.files.map(name => cfg.official + name)
     const updates = session.fromPartition('electron-updater', { cache: false })
@@ -260,6 +265,7 @@ async function run() {
   let nextReport = Date.now()
   while (Date.now() < deadline) {
     if (applyError) {
+      console.log('Erro do verificador do sistema', JSON.stringify(await app.evaluate(() => globalThis.qaUpdateErrors)))
       if (attempts !== 1 || !applyError.message.includes('macOS update verification timed out.')) throw applyError
       const timeoutFailure = applyError
       console.log('Prazo do cliente esgotado. Aguardando o evento nativo antes de tentar de novo.')

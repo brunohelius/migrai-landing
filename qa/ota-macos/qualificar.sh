@@ -19,6 +19,10 @@ root=$(mktemp -d "$RUNNER_TEMP/migrai-ota.XXXXXX")
 export QA_ROOT="$root"
 app="/Applications/MIGRAI Desktop.app"
 test ! -e "$app"
+echo "Versão de teste e espaço antes da extração"
+sw_vers
+df -h "$RUNNER_TEMP"
+echo "Limite de arquivos abertos: $(ulimit -n)"
 mkdir -p "$root/Applications" "$root/driver" "$root/feed"
 archive=Migrai-1.0.19-mac-arm64.zip
 custody="$RUNNER_TEMP/migrai-custody"
@@ -71,6 +75,24 @@ curl -fsSL --retry 2 https://registry.npmjs.org/playwright-core/-/playwright-cor
 test "$(openssl dgst -sha512 -binary "$root/driver.tgz" | openssl base64 -A)" = 'T9r+MZkTECl2+oUcZ26YgZzTrYidTsIhYYkJix+6iDOymOb1FB2RLLSOxRGnZGv5DStt+aduIVbt+E8WygXYpg=='
 tar -xzf "$root/driver.tgz" -C "$root/driver"
 if ! node "$here/qualificar.cjs"; then
+  echo 'Diagnóstico de leitura do pacote. A instalação não está aprovada.'
+  df -h "$RUNNER_TEMP"
+  for copy in "$HOME/Library/Caches/br.com.migrai.desktop.ShipIt"/update.*/"MIGRAI Desktop.app"; do
+    if [[ -d "$copy" && ! -L "$copy" ]]; then
+      stat -f '%Sp %N' "$copy" "$copy/Contents" "$copy/Contents/Resources/app-update.yml" || true
+      codesign --verify --deep --strict --verbose=2 "$copy" 2>&1 | tail -9 || true
+    fi
+  done
+  parent=$(mktemp -d "$root/leitura.XXXXXX")
+  ditto -x -k "$root/feed/$archive" "$parent"
+  candidate="$parent/MIGRAI Desktop.app"
+  test -d "$candidate" && test ! -L "$candidate"
+  echo 'Segunda leitura integral do mesmo ZIP por ditto, sem instalação'
+  stat -f '%Sp %N' "$candidate" "$candidate/Contents" "$candidate/Contents/Resources/app-update.yml"
+  codesign --verify --deep --strict --verbose=2 "$candidate" 2>&1 | tail -12 || true
+  xcrun stapler validate "$candidate" || true
+  spctl -a -t execute -vv "$candidate" || true
+  echo 'Fim do diagnóstico, atualização não comprovada'
   for log in "$HOME/Library/Caches/br.com.migrai.desktop.ShipIt"/ShipIt_*.log; do
     if test -f "$log"; then tail -12 "$log" | cut -c1-420; fi
   done
