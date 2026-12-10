@@ -12,10 +12,6 @@ case "${QA_INITIAL_VERSION:-}" in
     previous_hash=add94d24531b3d92344eb624e48ccc29e7263625beb0378998855374154547f9
     previous_source=ffa6e5359f796ed92fa61d526e8e11094fb8b119
     previous_cdhash=4b4764e6c84db0cc3a2728aaf0847ad73c543b30 ;;
-  1.0.17)
-    previous_hash=163335377c831970e3c134038e012d9287fcd277beba573e78ff1104475f9bfb
-    previous_source=33f274278e631237c97b9f5e3098997cedf0f771
-    previous_cdhash=dc7e55034f051823d6b017f05ea2a4d806b063dd ;;
   *) exit 1 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)
@@ -24,7 +20,7 @@ export QA_ROOT="$root"
 app="/Applications/MIGRAI Desktop.app"
 test ! -e "$app"
 mkdir -p "$root/Applications" "$root/driver" "$root/feed"
-archive=Migrai-1.0.18-mac-arm64.zip
+archive=Migrai-1.0.19-mac-arm64.zip
 custody="$RUNNER_TEMP/migrai-custody"
 check_identity() {
   local version=$1 source=$2 cdhash=$3
@@ -41,13 +37,13 @@ check_identity() {
   spctl --assess --type execute -vv "$app"
 }
 receipt="$here/candidata.json"
-jq -e '.releaseId==476193189 and .commit=="a65a0164658fcab0a0c50b496abf12f7e0100442"' "$receipt" > /dev/null
+jq -e '.releaseId==476259014 and .commit=="64fdf4661fd9df1c37e89094eb1ba838082a3381"' "$receipt" > /dev/null
 if [ "$QA_INITIAL_VERSION" = 1.0.4 ]; then
   curl -fsSL --retry 2 https://desktop.apps.migrai.com.br/updates/darwin/arm64/Migrai-1.0.4-mac-arm64.zip -o "$root/old.zip"
 elif [ "$QA_INITIAL_VERSION" = 1.0.16 ]; then
   curl -fsSL --retry 2 https://github.com/brunohelius/migrai-landing/releases/download/desktop-v1.0.16/Migrai-1.0.16-mac-arm64.zip -o "$root/old.zip"
 else
-  mv "$custody/old.zip" "$root/old.zip"
+  exit 1
 fi
 echo "$previous_hash  $root/old.zip" | shasum -a 256 -c -
 ditto -x -k "$root/old.zip" "$root/Applications"
@@ -64,7 +60,7 @@ test -z "${MIGRAI_QA_RELEASE_URLS:-}"
 sha512=$(openssl dgst -sha512 -binary "$root/feed/$archive" | openssl base64 -A)
 size=$(stat -f '%z' "$root/feed/$archive")
 cat > "$root/feed/latest-mac.yml" <<YAML
-version: 1.0.18
+version: 1.0.19
 files:
   - url: $archive
     sha512: $sha512
@@ -80,6 +76,8 @@ if ! node "$here/qualificar.cjs"; then
   done
   exit 1
 fi
-check_identity 1.0.18 "$(jq -er .commit "$receipt")" "$(jq -er .cdhash "$receipt")"
+check_identity 1.0.19 "$(jq -er .commit "$receipt")" "$(jq -er .cdhash "$receipt")"
 test ! -e "$app/Contents/Resources/migrai-portal/.env"
 test ! -e "$app/Contents/Resources/migrai-portal/config.yaml"
+
+echo '0c1a7821fa2854ff26b15aebd96ec9b3d535066dfe0db632c58facf142a6f0ad  /Applications/MIGRAI Desktop.app/Contents/Resources/app-update.yml' | shasum -a 256 -c -

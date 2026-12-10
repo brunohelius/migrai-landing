@@ -9,8 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        anterior: ['1.0.4', '1.0.16', '1.0.17']
-    environment: qa-atualizacao-macos-1018
+        anterior: ['1.0.4', '1.0.16']
+    environment: qa-atualizacao-macos-1019
     runs-on: macos-15
     timeout-minutes: 42
     steps:

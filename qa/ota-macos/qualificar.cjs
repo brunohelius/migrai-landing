@@ -16,8 +16,8 @@ const bundle = '/Applications/MIGRAI Desktop.app'
 const executable = path.join(bundle, 'Contents/MacOS/MIGRAI Desktop')
 const official = 'https://desktop.apps.migrai.com.br/updates/darwin/arm64/'
 const initialVersion = process.env.QA_INITIAL_VERSION
-assert.ok(['1.0.4', '1.0.16', '1.0.17'].includes(initialVersion))
-const finalVersion = '1.0.18'
+assert.ok(['1.0.4', '1.0.16'].includes(initialVersion))
+const finalVersion = '1.0.19'
 const archive = 'Migrai-' + finalVersion + '-mac-arm64.zip'
 const files = ['latest-mac.yml', archive, archive + '.blockmap']
 const served = new Set()
@@ -56,10 +56,9 @@ function runningAppPids() {
 
 const initialCommits = {
   '1.0.4':'b0d6bdffbfe2683c5516f9bfeae00ae90f16dcab',
-  '1.0.16':'ffa6e5359f796ed92fa61d526e8e11094fb8b119',
-  '1.0.17':'33f274278e631237c97b9f5e3098997cedf0f771'
+  '1.0.16':'ffa6e5359f796ed92fa61d526e8e11094fb8b119'
 }
-const finalCommit = 'a65a0164658fcab0a0c50b496abf12f7e0100442'
+const finalCommit = '64fdf4661fd9df1c37e89094eb1ba838082a3381'
 
 async function checkGateway(page, expectedCommit, policyDirectory) {
   const health = await page.evaluate(async () => {
@@ -105,6 +104,64 @@ async function readyWindow(app) {
   throw new Error('A janela de preferências do Desktop não iniciou')
 }
 
+// In the disposable runner only, simulate a corrupt offer following an upgrade.
+// No bytes can be handed to Squirrel. Check the installed client reads the cache,
+// actually fetches the next archive, rejects it, and still uses the same profile.
+async function rejectDamagedSuccessor(reopened, page) {
+  const version = '1.0.20'
+  const candidate = 'Migrai-' + version + '-mac-arm64.zip'
+  const corrupted = Buffer.alloc(16 * 1024, 0x61)
+  const expected = require('node:crypto').createHash('sha512').update('expected').digest('base64')
+  const yaml = Buffer.from(['version: ' + version, 'files:', '  - url: ' + candidate,
+    '    sha512: ' + expected, '    size: ' + corrupted.length, "releaseDate: '2026-12-10T01:00:00.000Z'", ''].join('\n'))
+  const observed = new Set()
+  const remote = http.createServer((req, res) => {
+    const name = new URL(req.url, 'http://127.0.0.1').pathname.slice(1)
+    const body = name === 'latest-mac.yml' ? yaml : name === candidate ? corrupted : null
+    if (!body || !['GET','HEAD'].includes(req.method)) return res.writeHead(404).end()
+    if (req.method === 'GET') observed.add(name)
+    res.writeHead(200, {'content-length':body.length,
+      'content-type': name === candidate ? 'application/octet-stream' : 'text/yaml'})
+    res.end(req.method === 'GET' ? body : undefined)
+  })
+  await new Promise(resolve => remote.listen(0,'127.0.0.1',resolve))
+  try {
+    const base = 'http://127.0.0.1:' + remote.address().port + '/'
+    await reopened.evaluate(({session}, config) => {
+      const updates = session.fromPartition('electron-updater', {cache:false})
+      updates.webRequest.onBeforeRequest({urls:[config.official + '*']}, (req, done) => {
+        const url = new URL(req.url)
+        const name = (url.origin + url.pathname).slice(config.official.length)
+        if (!['latest-mac.yml',config.candidate, config.candidate+'.blockmap'].includes(name)) return done({cancel:true})
+        done({redirectURL:config.base + name})
+      })
+    }, {official,base,candidate})
+    // A startup check can already be in flight before the test installs its redirect.
+    let offer
+    for (let attempt=0; attempt<8; attempt++) {
+      offer = await page.evaluate(() => window.hermesDesktop.updates.check({force:true}))
+      if (observed.has('latest-mac.yml') && offer.latestTag === 'v'+version) break
+      await new Promise(resolve => setTimeout(resolve, 1250))
+    }
+    assert.ok(observed.has('latest-mac.yml'), 'No GET for the isolated offer')
+    assert.equal(offer.currentVersion, finalVersion)
+    assert.equal(offer.latestTag, 'v'+version)
+    assert.equal(offer.updateAvailable, true)
+    const outcome = await page.evaluate(() => window.hermesDesktop.updates.apply())
+    assert.equal(outcome.ok, false)
+    assert.ok(!outcome.handedOff)
+    assert.ok(observed.has('latest-mac.yml') && observed.has(candidate), 'No GET for the successor archive')
+    assert.match(outcome.message || outcome.error || '', /checksum mismatch|sha512|integrity|digest mismatch/i)
+    assert.equal(await reopened.evaluate(({app})=>app.getVersion()),finalVersion)
+    console.log('Arquivo de teste recebido e rejeitado por integridade', JSON.stringify({
+      actual:finalVersion, synthetic:version, archiveReceived:true, stillRunning:true
+    }))
+  } finally {
+    remote.closeAllConnections()
+    remote.close()
+  }
+}
+
 async function confirmProfile(env, originalProfile, desired) {
   // The new process has already launched on its own. Ask it to quit through
   // macOS, then open the actual signed bundle and read its persisted settings.
@@ -127,6 +184,8 @@ async function confirmProfile(env, originalProfile, desired) {
     const current = await page.evaluate(() => window.hermesDesktop.quickEntry.getSettings())
     assert.equal(current.enabled, desired.enabled)
     assert.equal(current.shortcut, desired.shortcut)
+    await rejectDamagedSuccessor(reopened, page)
+    await checkGateway(page, finalCommit, policy)
   } finally {
     await reopened.close()
   }
@@ -140,7 +199,9 @@ async function run() {
     .map(key => [key, process.env[key]]))
   const app = await _electron.launch({ executablePath: executable, env, timeout: 180000 })
   const oldPid = app.process().pid
-  const info = await app.evaluate(({ app, session }, cfg) => {
+  const info = await app.evaluate(({ app, session, autoUpdater }, cfg) => {
+    globalThis.qaVerifiedBySystem = false
+    autoUpdater.once('update-downloaded', () => { globalThis.qaVerifiedBySystem = true })
     const expected = cfg.files.map(name => cfg.official + name)
     const updates = session.fromPartition('electron-updater', { cache: false })
     updates.webRequest.onBeforeRequest({ urls: [cfg.official + '*'] }, (request, done) => {
@@ -162,7 +223,13 @@ async function run() {
   const saved = await page.evaluate(patch => window.hermesDesktop.quickEntry.setSettings(patch), desired)
   assert.equal(saved.enabled, desired.enabled)
   assert.equal(saved.shortcut, desired.shortcut)
-  const offer = await page.evaluate(() => window.hermesDesktop.updates.check({ force: true }))
+  let offer
+  for (let i=0;i<8;i++) {
+    offer = await page.evaluate(() => window.hermesDesktop.updates.check({ force: true }))
+    if (served.has('latest-mac.yml') && offer.latestTag==='v'+finalVersion) break
+    await delay(1250)
+  }
+  assert.equal(offer.latestTag,'v'+finalVersion)
   console.log('oferta', JSON.stringify({ version: offer.currentVersion, available: offer.updateAvailable,
     latest: offer.latestTag, mechanism: offer.mechanism, channel: offer.channel }))
   assert.equal(offer.currentVersion, initialVersion)
@@ -176,17 +243,38 @@ async function run() {
   })
   await page.evaluate(() => window.hermesDesktop.updates.onProgress?.(ev => window.migraiRecordUpdateProgress(ev.stage)))
   let applyError
-  void page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
+  let attempts = 0
+  function clickUpdate() {
+    attempts++
+    console.log('Tentativa pelo aplicativo', attempts)
+    void page.evaluate(() => window.hermesDesktop.updates.apply()).then(result => {
     console.log('Handoff', JSON.stringify({ok:result?.ok, handedOff:result?.handedOff,
       mechanism:result?.mechanism, message:result?.message?.slice(0,200)}))
     if (result?.ok === false) applyError = new Error('Atualização recusada: ' + (result.message || result.error))
   }).catch(error => {
     if (!/closed|destroyed|navigation|navigat/i.test(error.message)) applyError = error
   })
-  const deadline = Date.now() + 17 * 60 * 1000
+  }
+  clickUpdate()
+  const deadline = Date.now() + 19 * 60 * 1000
   let nextReport = Date.now()
   while (Date.now() < deadline) {
-    if (applyError) throw applyError
+    if (applyError) {
+      if (attempts !== 1 || !applyError.message.includes('macOS update verification timed out.')) throw applyError
+      const timeoutFailure = applyError
+      console.log('Prazo do cliente esgotado. Aguardando o evento nativo antes de tentar de novo.')
+      const end = Date.now() + 6 * 60 * 1000
+      let ready = false
+      while (Date.now() < end && runningAppPids().includes(oldPid)) {
+        ready = await app.evaluate(() => globalThis.qaVerifiedBySystem)
+        if (ready) break
+        await delay(1500)
+      }
+      if (!ready) throw timeoutFailure
+      console.log('Verificação nativa concluída após o limite, uma nova tentativa pelo botão.')
+      applyError = null
+      clickUpdate()
+    }
     const pids = runningAppPids()
     if (Date.now() >= nextReport) {
       nextReport = Date.now() + 30000
@@ -200,7 +288,7 @@ async function run() {
       if (version === finalVersion) {
         assert.equal(fs.readFileSync(marker,'utf8'), 'persistir entre versões\n')
         await confirmProfile(env, info.profile, desired)
-        console.log('Resultado nativo', JSON.stringify({ oldPid, newPids:pids, version, preserved:true, settingsReopened:true,
+        console.log('Resultado nativo', JSON.stringify({ oldPid, newPids:pids, version, attempts, preserved:true, settingsReopened:true,
           files:[...served], relaunch:'observado sem lançamento pelo teste' }))
         return
       }

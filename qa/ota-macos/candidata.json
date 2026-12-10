@@ -1,18 +1,18 @@
 {
-  "releaseId": 476193189,
-  "commit": "a65a0164658fcab0a0c50b496abf12f7e0100442",
-  "cdhash": "9226817871da2a816e1dc29855e4e0ab852685ce",
+  "releaseId": 476259014,
+  "commit": "64fdf4661fd9df1c37e89094eb1ba838082a3381",
+  "cdhash": "64c3894f622ccefedb0d7b41f9a82d6e21413674",
   "assets": {
-    "Migrai-1.0.18-mac-arm64.zip": {
-      "id": 858961448,
-      "size": 934650419,
-      "sha256": "0b2e5c1ab041dc6a37c9b2ea203825c11019cdcaaf370ddac128c3a26b99856d"
+    "Migrai-1.0.19-mac-arm64.zip": {
+      "id": 859210632,
+      "size": 934653257,
+      "sha256": "ba55a5b9e4cbd941a1f43da362e7461ce2c27fc5035df524ff582c350305088e"
     },
-    "Migrai-1.0.18-mac-arm64.zip.blockmap": {
-      "id": 858969511,
-      "size": 936601,
-      "sha256": "fea95a1494c0f15401c49d10a99217fc07ee2142eb550e2089c42ead51842886"
+    "Migrai-1.0.19-mac-arm64.zip.blockmap": {
+      "id": 859216301,
+      "size": 944666,
+      "sha256": "9d00165da3989a24a84f524a121f4505c6c34a0633347f7e41413211994fedef"
     }
   },
-  "verifiedUtc": "2026-12-10T06:16:26.000431+00:00"
+  "verifiedUtc": "2026-12-10T07:33:45.522792+00:00"
 }

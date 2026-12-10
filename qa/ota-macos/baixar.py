@@ -34,15 +34,10 @@ def main():
     links = json.loads(os.environ.pop("MIGRAI_QA_RELEASE_URLS"))
     root = Path(os.environ["RUNNER_TEMP"]) / "migrai-custody"
     root.mkdir(mode=0o700)
-    if sys.argv[1:] == ["smoke"]:
-        acquire(links, {"id":858612232, "size":944285, "sha256":"2320b0415bc6526236c96a8673b3b2fcced4d980569704b6e5437f012416bef2"}, root/"smoke.blockmap")
-        return
     release = json.loads(Path(__file__).with_name("candidata.json").read_bytes())
-    if release["releaseId"] != 476193189 or release["commit"] != "a65a0164658fcab0a0c50b496abf12f7e0100442":
+    if release["releaseId"] != 476259014 or release["commit"] != "64fdf4661fd9df1c37e89094eb1ba838082a3381":
         raise SystemExit("Revisão inesperada")
-    if os.environ["QA_INITIAL_VERSION"] == "1.0.17":
-        acquire(links, {"id":858612217, "size":933779584, "sha256":"163335377c831970e3c134038e012d9287fcd277beba573e78ff1104475f9bfb"}, root/"old.zip")
-    for name in ("Migrai-1.0.18-mac-arm64.zip", "Migrai-1.0.18-mac-arm64.zip.blockmap"):
+    for name in ("Migrai-1.0.19-mac-arm64.zip", "Migrai-1.0.19-mac-arm64.zip.blockmap"):
         acquire(links, release["assets"][name], root/name)
 
 if __name__ == "__main__":
