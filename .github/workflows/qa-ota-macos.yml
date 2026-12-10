@@ -1,28 +1,64 @@
-name: Qualificar atualização MIGRAI no macOS
+name: Comparar arquivos OTA do MIGRAI no macOS ARM64
 on:
   push:
     branches: [codex/qa-ota-macos-1016]
-permissions:
-  contents: read
+    paths:
+      - '.github/workflows/qa-ota-macos.yml'
+      - 'qa/ota-macos/**'
+permissions: {}
 jobs:
-  atualizar:
-    strategy:
-      fail-fast: false
-      matrix:
-        anterior: ['1.0.16']
-    environment: qa-macos-1019-dmg
+  controle:
+    name: 1.0.16 para 1.0.19 com ZIP original
     runs-on: macos-15
     timeout-minutes: 42
+    env:
+      QA_INITIAL_VERSION: '1.0.16'
+      QA_ARCHIVE_FORMAT: original
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Receber os arquivos em custódia e conferir tamanho e SHA-256
-        env:
-          QA_INITIAL_VERSION: ${{ matrix.anterior }}
-          MIGRAI_QA_RELEASE_URLS: ${{ secrets.MIGRAI_QA_RELEASE_URLS }}
-        run: python3 -I qa/ota-macos/baixar.py
-      - name: Verificar assinatura, atualizar e reabrir o perfil
-        env:
-          QA_INITIAL_VERSION: ${{ matrix.anterior }}
-        run: bash qa/ota-macos/qualificar.sh
+      - name: Receber a revisão pública de QA
+        run: |
+          git init .
+          git fetch --no-tags --depth=1 https://github.com/brunohelius/migrai-landing.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Conferir, atualizar e reabrir o Desktop no macOS
+        run: |
+          python3 -I qa/ota-macos/baixar.py
+          bash qa/ota-macos/qualificar.sh
+  ditto:
+    name: 1.0.16 para 1.0.19 com ZIP ditto
+    runs-on: macos-15
+    timeout-minutes: 42
+    env:
+      QA_INITIAL_VERSION: '1.0.16'
+      QA_ARCHIVE_FORMAT: ditto
+    steps:
+      - name: Receber a revisão pública de QA
+        run: |
+          git init .
+          git fetch --no-tags --depth=1 https://github.com/brunohelius/migrai-landing.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Conferir, atualizar e reabrir o Desktop no macOS
+        run: |
+          python3 -I qa/ota-macos/baixar.py
+          bash qa/ota-macos/qualificar.sh
+  cliente_anterior:
+    name: 1.0.4 para 1.0.19 com ZIP ditto
+    needs: ditto
+    runs-on: macos-15
+    timeout-minutes: 42
+    env:
+      QA_INITIAL_VERSION: '1.0.4'
+      QA_ARCHIVE_FORMAT: ditto
+    steps:
+      - name: Receber a revisão pública de QA
+        run: |
+          git init .
+          git fetch --no-tags --depth=1 https://github.com/brunohelius/migrai-landing.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Conferir, atualizar e reabrir o Desktop no macOS
+        run: |
+          python3 -I qa/ota-macos/baixar.py
+          bash qa/ota-macos/qualificar.sh

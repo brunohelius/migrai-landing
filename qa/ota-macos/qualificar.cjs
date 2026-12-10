@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawn } = require('node:child_process')
 const { setTimeout: delay } = require('node:timers/promises')
 
 const root = process.env.QA_ROOT
@@ -19,10 +19,10 @@ const initialVersion = process.env.QA_INITIAL_VERSION
 assert.ok(['1.0.4', '1.0.16'].includes(initialVersion))
 const finalVersion = '1.0.19'
 const archive = 'Migrai-' + finalVersion + '-mac-arm64.zip'
-const files = ['latest-mac.yml', archive, archive + '.blockmap']
+const files = ['latest-mac.yml', archive]
 const served = new Set()
 
-// Only the three sealed release files are reachable in this disposable test.
+// Both arms serve the complete archive and its isolated manifest.
 const feed = http.createServer((req, res) => {
   const name = new URL(req.url, 'http://127.0.0.1').pathname.slice(1)
   if (!files.includes(name) || !['GET', 'HEAD'].includes(req.method)) {
@@ -46,6 +46,42 @@ const feed = http.createServer((req, res) => {
   served.add(name)
   fs.createReadStream(source, { start, end }).pipe(res)
 })
+
+// Read-only observation of the additional verifier context. Squirrel deletes
+// its temporary bundle before delivering its error back to Electron.
+let filesystemTrace
+function startFilesystemTrace(pid) {
+  assert.ok(Number.isInteger(pid) && pid > 1)
+  const child = spawn('/usr/bin/sudo', ['-n', '/usr/bin/fs_usage', '-w', '-f', 'filesys', '-t', '1180', String(pid)],
+    { stdio: ['ignore', 'pipe', 'pipe'] })
+  let pending = ''
+  let available = true
+  let cacheOperations = 0
+  const failures = new Set()
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    const lines = (pending + chunk).split('\n')
+    pending = lines.pop().slice(-1000)
+    for (const line of lines) {
+      const pathMatch = line.match(/br\.com\.migrai\.desktop\.ShipIt\/(update\.[a-zA-Z0-9]+\/.*?)\s+\d+\.\d+/)
+      if (!pathMatch) continue
+      ++cacheOperations
+      const error = line.match(/\[\s*(\d+)\s*\]|Err#(\d+)\b|\b(EACCES|ENOENT|EPERM|EIO|EMFILE|ENOTDIR|ENOSPC)\b/)
+      if (!error || failures.size >= 80) continue
+      failures.add(JSON.stringify({ operation: line.trim().split(/\s+/)[1],
+        errno: error[1] || error[2] || error[3], path: pathMatch[1].slice(0, 220) }))
+    }
+  })
+  child.stderr.on('data', () => { available = false })
+  child.on('error', () => { available = false })
+  return {
+    report() {
+      console.log('Operações de arquivo do atualizador', JSON.stringify({available, cacheOperations,
+        failures: [...failures].map(line => JSON.parse(line))}))
+    },
+    stop() { if (child.exitCode === null) child.kill('SIGTERM') }
+  }
+}
 
 function runningAppPids() {
   const rows = execFileSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' })
@@ -214,7 +250,12 @@ async function run() {
     globalThis.qaUpdateErrors = []
     autoUpdater.on('error', (error) => {
       const onlyCode = value => typeof value === 'number' || (typeof value === 'string' && /^[A-Z_a-z0-9.-]{1,50}$/.test(value)) ? value : null
-      globalThis.qaUpdateErrors.push({ code: onlyCode(error.code), domain: onlyCode(error.domain) })
+      const chain = []
+      for (let item = error; item && chain.length < 4; item = item.cause ?? item.userInfo?.NSUnderlyingError) {
+        chain.push({ code: onlyCode(item.code), domain: onlyCode(item.domain),
+          message: typeof item.message === 'string' ? item.message.slice(0, 400) : null })
+      }
+      globalThis.qaUpdateErrors.push(chain)
     })
     autoUpdater.once('update-downloaded', () => { globalThis.qaVerifiedBySystem = true })
     const expected = cfg.files.map(name => cfg.official + name)
@@ -222,7 +263,7 @@ async function run() {
     updates.webRequest.onBeforeRequest({ urls: [cfg.official + '*'] }, (request, done) => {
       const url = new URL(request.url)
       const index = expected.indexOf(url.origin + url.pathname)
-      if (index < 0) return done({})
+      if (index < 0) return done({ cancel: true })
       done({ redirectURL: cfg.base + cfg.files[index] })
     })
     return { version: app.getVersion(), profile: app.getPath('userData'), packaged: app.isPackaged }
@@ -270,12 +311,14 @@ async function run() {
     if (!/closed|destroyed|navigation|navigat/i.test(error.message)) applyError = error
   })
   }
+  filesystemTrace = startFilesystemTrace(oldPid)
   clickUpdate()
   const deadline = Date.now() + 19 * 60 * 1000
   let nextReport = Date.now()
   while (Date.now() < deadline) {
     if (applyError) {
       console.log('Erro do verificador do sistema', JSON.stringify(await app.evaluate(() => globalThis.qaUpdateErrors)))
+      filesystemTrace.report()
       if (attempts !== 1 || !applyError.message.includes('macOS update verification timed out.')) throw applyError
       const timeoutFailure = applyError
       console.log('Prazo do cliente esgotado. Aguardando o evento nativo antes de tentar de novo.')
@@ -313,4 +356,12 @@ async function run() {
   }
   throw new Error('Sem troca e relançamento comprovados. Arquivos lidos: ' + [...served].join(', '))
 }
-run().then(() => process.exit(0)).catch(error => {console.error(error.message);console.error(String(error.stack).split("\n").filter(line => line.includes("qualificar.cjs:")).join("\n"));process.exit(1)})
+function finish(code) {
+  filesystemTrace?.stop()
+  process.exit(code)
+}
+run().then(() => finish(0)).catch(error => {
+  console.error(error.message)
+  console.error(String(error.stack).split('\n').filter(line => line.includes('qualificar.cjs:')).join('\n'))
+  finish(1)
+})

@@ -1,47 +1,43 @@
-"""Download only the files approved for this QA job. Keep credentials out of the app process."""
+"""Fetch the immutable public archive and blockmap for this OTA comparison."""
+
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
-import sys
-from urllib.parse import urlsplit
+import subprocess
 
-def acquire(links, asset, output):
-    identity = str(asset["id"])
-    url = urlsplit(links[identity])
-    if (url.scheme != "https" or url.netloc != "release-assets.githubusercontent.com"
-            or not url.path.startswith("/github-production-release-asset/1308023291/")):
-        raise SystemExit("Origem de download inválida")
-    conn = http.client.HTTPSConnection(url.netloc, timeout=90)
-    try:
-        conn.request("GET", url.path + "?" + url.query, headers={"User-Agent":"MIGRAI-Desktop-QA"})
-        response = conn.getresponse()
-        if response.status != 200 or int(response.getheader("Content-Length", "-1")) != asset["size"]:
-            raise SystemExit(f"Falha de download ou tamanho incorreto, HTTP {response.status}")
-        digest = hashlib.sha256()
-        with output.open("xb") as destination:
-            while data := response.read(1024 * 1024):
-                digest.update(data)
-                destination.write(data)
-        if digest.hexdigest() != asset["sha256"] or output.stat().st_size != asset["size"]:
-            raise SystemExit("Falha de integridade")
-        print(f"Arquivo {identity} conferido. SHA-256 {digest.hexdigest()}, {output.stat().st_size} bytes.")
-    finally:
-        conn.close()
+
+RELEASE = "https://github.com/brunohelius/migrai-landing/releases/download/desktop-v1.0.19/"
+ARCHIVE = "Migrai-1.0.19-mac-arm64.zip"
+
+
+def acquire(name, asset, output):
+    subprocess.run([
+        "/usr/bin/curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+        "--retry", "2", "--max-time", "180", RELEASE + name, "-o", str(output),
+    ], check=True)
+    checksum = hashlib.sha256()
+    with output.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            checksum.update(block)
+    digest = checksum.hexdigest()
+    size = output.stat().st_size
+    if (size, digest) != (asset["size"], asset["sha256"]):
+        raise SystemExit(f"Integridade divergente: {name}")
+    print(f"Ativo público {asset['id']}: {digest}, {size} bytes ({name})")
+
 
 def main():
-    links = json.loads(os.environ.pop("MIGRAI_QA_RELEASE_URLS"))
-    root = Path(os.environ["RUNNER_TEMP"]) / "migrai-custody"
-    root.mkdir(mode=0o700)
-    release = json.loads(Path(__file__).with_name("candidata.json").read_bytes())
-    if release["releaseId"] != 476259014 or release["commit"] != "64fdf4661fd9df1c37e89094eb1ba838082a3381":
+    if (os.getenv("GITHUB_ACTIONS"), os.getenv("GITHUB_REPOSITORY")) != ("true", "brunohelius/migrai-landing"):
+        raise SystemExit("Este comando exige o runner de QA do repositório público")
+    custody = Path(os.environ["RUNNER_TEMP"]) / "migrai-custody"
+    custody.mkdir(mode=0o700)
+    receipt = json.loads(Path(__file__).with_name("candidata.json").read_bytes())
+    if (receipt["releaseId"], receipt["commit"]) != (476259014, "64fdf4661fd9df1c37e89094eb1ba838082a3381"):
         raise SystemExit("Revisão inesperada")
-    for name in ("Migrai-1.0.19-mac-arm64.zip", "Migrai-1.0.19-mac-arm64.zip.blockmap"):
-        acquire(links, release["assets"][name], root/name)
+    for name in (ARCHIVE, ARCHIVE + ".blockmap"):
+        acquire(name, receipt["assets"][name], custody / name)
+
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        raise SystemExit(f"Download interrompido ({type(exc).__name__})") from None
+    main()
