@@ -1,0 +1,15 @@
+name: Qualificar atualização MIGRAI no macOS
+on:
+  push:
+    branches: [codex/qa-ota-macos-1016]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: bash qa/ota-macos/qualificar.sh
