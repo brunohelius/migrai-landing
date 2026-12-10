@@ -1,4 +1,4 @@
-name: Comparar arquivos OTA do MIGRAI no macOS ARM64
+name: Diagnosticar verificação OTA do MIGRAI no macOS ARM64
 on:
   push:
     branches: [codex/qa-ota-macos-1016]
@@ -8,49 +8,12 @@ on:
 permissions: {}
 jobs:
   controle:
-    name: 1.0.16 para 1.0.19 com ZIP original
+    name: Observar a verificação da 1.0.16 com o ZIP público
     runs-on: macos-15
     timeout-minutes: 42
     env:
       QA_INITIAL_VERSION: '1.0.16'
       QA_ARCHIVE_FORMAT: original
-    steps:
-      - name: Receber a revisão pública de QA
-        run: |
-          git init .
-          git fetch --no-tags --depth=1 https://github.com/brunohelius/migrai-landing.git "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Conferir, atualizar e reabrir o Desktop no macOS
-        run: |
-          python3 -I qa/ota-macos/baixar.py
-          bash qa/ota-macos/qualificar.sh
-  ditto:
-    name: 1.0.16 para 1.0.19 com ZIP ditto
-    runs-on: macos-15
-    timeout-minutes: 42
-    env:
-      QA_INITIAL_VERSION: '1.0.16'
-      QA_ARCHIVE_FORMAT: ditto
-    steps:
-      - name: Receber a revisão pública de QA
-        run: |
-          git init .
-          git fetch --no-tags --depth=1 https://github.com/brunohelius/migrai-landing.git "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Conferir, atualizar e reabrir o Desktop no macOS
-        run: |
-          python3 -I qa/ota-macos/baixar.py
-          bash qa/ota-macos/qualificar.sh
-  cliente_anterior:
-    name: 1.0.4 para 1.0.19 com ZIP ditto
-    needs: ditto
-    runs-on: macos-15
-    timeout-minutes: 42
-    env:
-      QA_INITIAL_VERSION: '1.0.4'
-      QA_ARCHIVE_FORMAT: ditto
     steps:
       - name: Receber a revisão pública de QA
         run: |

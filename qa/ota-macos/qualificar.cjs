@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const { createHash } = require('node:crypto')
 const http = require('node:http')
 const path = require('node:path')
 const { execFileSync, spawn } = require('node:child_process')
@@ -57,7 +58,9 @@ function startFilesystemTrace(pid) {
   let pending = ''
   let available = true
   let cacheOperations = 0
-  const failures = new Set()
+  const failuresBeforeCleanup = new Set()
+  const readsOfSignature = []
+  let cleanupStarted = false
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => {
     const lines = (pending + chunk).split('\n')
@@ -66,20 +69,72 @@ function startFilesystemTrace(pid) {
       const pathMatch = line.match(/br\.com\.migrai\.desktop\.ShipIt\/(update\.[a-zA-Z0-9]+\/.*?)\s+\d+\.\d+/)
       if (!pathMatch) continue
       ++cacheOperations
+      const [at, operation] = line.trim().split(/\s+/, 2)
+      const resource = pathMatch[1].split('/').slice(1).join('/')
+      if ((operation === 'unlink' || operation === 'rmdir') && resource.startsWith('MIGRAI Desktop.app')) cleanupStarted = true
       const error = line.match(/\[\s*(\d+)\s*\]|Err#(\d+)\b|\b(EACCES|ENOENT|EPERM|EIO|EMFILE|ENOTDIR|ENOSPC)\b/)
-      if (!error || failures.size >= 80) continue
-      failures.add(JSON.stringify({ operation: line.trim().split(/\s+/)[1],
-        errno: error[1] || error[2] || error[3], path: pathMatch[1].slice(0, 220) }))
+      const errno = error?.[1] || error?.[2] || error?.[3] || null
+      if (!cleanupStarted && errno && failuresBeforeCleanup.size < 30) {
+        failuresBeforeCleanup.add(JSON.stringify({ operation, errno, resource: resource.slice(0, 140) }))
+      }
+      if (!cleanupStarted && readsOfSignature.length < 50 && /\/Contents\/(?:Info\.plist|MacOS\/MIGRAI Desktop|_CodeSignature\/CodeResources)$/.test(resource)) {
+        readsOfSignature.push({ at, operation, errno, resource })
+      }
     }
   })
   child.stderr.on('data', () => { available = false })
   child.on('error', () => { available = false })
   return {
     report() {
-      console.log('Operações de arquivo do atualizador', JSON.stringify({available, cacheOperations,
-        failures: [...failures].map(line => JSON.parse(line))}))
+      console.log('Operações de arquivo do atualizador', JSON.stringify({available, cacheOperations, cleanupStarted,
+        failuresBeforeCleanup: [...failuresBeforeCleanup].map(line => JSON.parse(line)), readsOfSignature}))
     },
     stop() { if (child.exitCode === null) child.kill('SIGTERM') }
+  }
+}
+
+// Poll only the installed product's temporary bundle. There is no write to
+// the cache, no extra update check and no change to the verifier flags.
+const signaturePaths = [
+  ['Contents/Info.plist', 6870, 'b35c2b6076272eb9c004546ee39445efeb87adf5df41f09c315dd8a5545fb520'],
+  ['Contents/MacOS/MIGRAI Desktop', 53392, '7b8a8521992fbacc32f15d3e96b141e79054369d0ee940914ef7baadfae8a192'],
+  ['Contents/_CodeSignature/CodeResources', 42377416, null]
+]
+let cacheObservation
+function observeUpdateCache() {
+  const directory = path.join(process.env.HOME, 'Library/Caches/br.com.migrai.desktop.ShipIt')
+  const candidates = new Map()
+  const timer = setInterval(() => {
+    if (!fs.existsSync(directory)) return
+    for (const entry of fs.readdirSync(directory,{withFileTypes:true})) {
+      if (!entry.isDirectory() || !/^update\.[a-zA-Z0-9]+$/.test(entry.name)) continue
+      const stage = path.join(directory,entry.name,'MIGRAI Desktop.app')
+      const files = signaturePaths.map(([relative, expectedSize, expectedHash]) => {
+        const file = path.join(stage,relative)
+        try {
+          const actual = fs.lstatSync(file)
+          if (!actual.isFile()) return {file:relative, regular:false}
+          const expectedBytes = actual.size === expectedSize
+          return {file:relative, regular:true, bytes:actual.size, expectedBytes,
+            mode:(actual.mode & 0o777).toString(8), ownsFile:actual.uid === process.getuid(),
+            sameBytes:expectedBytes && expectedHash ? createHash('sha256').update(fs.readFileSync(file)).digest('hex') === expectedHash : null}
+        } catch (error) {
+          return {file:relative, errno:error.code}
+        }
+      })
+      const snapshot = JSON.stringify(files)
+      const history = candidates.get(entry.name) ?? []
+      if (history.at(-1)?.snapshot !== snapshot) {
+        history.push({at:Date.now(), snapshot})
+        if (history.length > 15) history.splice(1,1)
+        candidates.set(entry.name,history)
+      }
+    }
+  },100)
+  return {
+    report() { console.log('Arquivos de assinatura observados antes da limpeza', JSON.stringify([...candidates.values()].map(
+      history => history.map(({at,snapshot}) => ({at,files:JSON.parse(snapshot)}))))) },
+    stop() { clearInterval(timer) }
   }
 }
 
@@ -248,6 +303,12 @@ async function run() {
   const info = await app.evaluate(({ app, session, autoUpdater }, cfg) => {
     globalThis.qaVerifiedBySystem = false
     globalThis.qaUpdateErrors = []
+    globalThis.qaNativeChecks = []
+    const nativeCheck = autoUpdater.checkForUpdates
+    autoUpdater.checkForUpdates = function (...args) {
+      if (globalThis.qaNativeChecks.length < 15) globalThis.qaNativeChecks.push({ at:Date.now() })
+      return Reflect.apply(nativeCheck, this, args)
+    }
     autoUpdater.on('error', (error) => {
       const onlyCode = value => typeof value === 'number' || (typeof value === 'string' && /^[A-Z_a-z0-9.-]{1,50}$/.test(value)) ? value : null
       const chain = []
@@ -255,7 +316,7 @@ async function run() {
         chain.push({ code: onlyCode(item.code), domain: onlyCode(item.domain),
           message: typeof item.message === 'string' ? item.message.slice(0, 400) : null })
       }
-      globalThis.qaUpdateErrors.push(chain)
+      globalThis.qaUpdateErrors.push({at:Date.now(), chain})
     })
     autoUpdater.once('update-downloaded', () => { globalThis.qaVerifiedBySystem = true })
     const expected = cfg.files.map(name => cfg.official + name)
@@ -312,13 +373,16 @@ async function run() {
   })
   }
   filesystemTrace = startFilesystemTrace(oldPid)
+  cacheObservation = observeUpdateCache()
   clickUpdate()
   const deadline = Date.now() + 19 * 60 * 1000
   let nextReport = Date.now()
   while (Date.now() < deadline) {
     if (applyError) {
-      console.log('Erro do verificador do sistema', JSON.stringify(await app.evaluate(() => globalThis.qaUpdateErrors)))
+      console.log('Erro do verificador do sistema', JSON.stringify(await app.evaluate(() =>
+        ({errors:globalThis.qaUpdateErrors, checks:globalThis.qaNativeChecks}))))
       filesystemTrace.report()
+      cacheObservation.report()
       if (attempts !== 1 || !applyError.message.includes('macOS update verification timed out.')) throw applyError
       const timeoutFailure = applyError
       console.log('Prazo do cliente esgotado. Aguardando o evento nativo antes de tentar de novo.')
@@ -358,6 +422,7 @@ async function run() {
 }
 function finish(code) {
   filesystemTrace?.stop()
+  cacheObservation?.stop()
   process.exit(code)
 }
 run().then(() => finish(0)).catch(error => {
