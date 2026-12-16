@@ -1,0 +1,14 @@
+version: 1.0.24
+files:
+  - url: Migrai-1.0.24-mac-arm64.zip
+    sha512: >-
+      T6u5tWZL+rAiKHGspPjWHpDwoQBQzkPVG/308T2lCqiE+QPC3EddP7iXELIwma5mnpouPH2DoGZOc1MMHdTZ8w==
+    size: 935125389
+  - url: Migrai-1.0.24-mac-arm64.dmg
+    sha512: >-
+      cbExVAQhN3NfZimbfLOGpbLm3OhHckOWs+z4x8/qVPdf1n0nE2tzcB+CiL54Xnh6mGVdnRNhsCjyW8kFAkEYqA==
+    size: 899136728
+path: Migrai-1.0.24-mac-arm64.zip
+sha512: >-
+  T6u5tWZL+rAiKHGspPjWHpDwoQBQzkPVG/308T2lCqiE+QPC3EddP7iXELIwma5mnpouPH2DoGZOc1MMHdTZ8w==
+releaseDate: '2026-12-16T15:14:06.133Z'
