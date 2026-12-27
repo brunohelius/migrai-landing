@@ -1,0 +1,412 @@
+name: Windows 1.1.1 | Ensaio OTA com origem simulada
+on:
+  push:
+    branches: [codex/qa-ota-windows-111-default]
+    paths:
+      - .github/workflows/qa-ota-windows-111-default.yml
+permissions: {}
+concurrency:
+  group: qa-ota-windows-111-default
+  cancel-in-progress: false
+jobs:
+  ota:
+    if: github.repository == 'brunohelius/migrai-landing' && github.event.repository.private == false && github.event.created == true && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 93
+    steps:
+      - name: Conferir oferta, aplicação, reinício e perfil sintético
+        shell: pwsh
+        env:
+          QA_HOST: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:QA_HOST -ne 'github-hosted' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_RUN_ATTEMPT -ne '1') { throw 'Unexpected environment' }
+          $root = Join-Path $env:RUNNER_TEMP 'public-win-check'
+          $null = New-Item -Path $root -ItemType Directory
+          @'
+          param(
+            [Parameter(Mandatory)][ValidateSet('Install','Watch')][string]$Mode,
+            [Parameter(Mandatory)][string]$Sha,
+            [int]$Original = 0
+          )
+          $ErrorActionPreference = 'Stop'
+          if (!$IsWindows -or $env:QA_WINDOWS -ne 'disposable-2025' -or $Sha -cnotmatch '^[0-9a-f]{64}$') {throw 'Unexpected runtime'}
+          $filename = 'Migrai-1.1.1-win-x64.exe'
+          $setupPath = Join-Path $PSScriptRoot $filename
+          $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+          function Locate {
+            $found=@(Get-ChildItem -LiteralPath $programs -Directory | ForEach-Object { Join-Path $_.FullName 'MIGRAI Desktop.exe' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+            if ($found.Count -ne 1) {throw 'Unknown installation directory'}
+            return Split-Path -Parent $found[0]
+          }
+          $dir = if ($Mode -eq 'Install') {Join-Path $programs 'MIGRAI Desktop'} else {Locate}
+          $exe = Join-Path $dir 'MIGRAI Desktop.exe'
+          function Assert-Package([string]$Path) {
+            if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha) {throw 'Unexpected installer'}
+          }
+          if ($Mode -eq 'Install') {
+            if (Test-Path -LiteralPath $dir) {throw 'Installation already present'}
+            Assert-Package $setupPath
+            $p = Start-Process -FilePath $setupPath -ArgumentList '/S' -PassThru
+            if (!$p.WaitForExit(1560000) -or $p.ExitCode -ne 0) {throw 'Install failed'}
+            $dir=Locate
+            $exe=Join-Path $dir 'MIGRAI Desktop.exe'
+            [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'installed.txt'),$exe)
+            if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {throw 'Missing app'}
+            '{"initial":true}'
+            exit 0
+          }
+          $originalExe=(Get-CimInstance Win32_Process -Filter "ProcessId=$Original").ExecutablePath
+          if ($Original -le 0 -or !$originalExe -or [IO.Path]::GetFullPath($originalExe) -ine [IO.Path]::GetFullPath($exe)) {throw 'Wrong original instance'}
+          $limit = [DateTime]::UtcNow.AddMinutes(21)
+          $started = [DateTime]::UtcNow
+          function Diag([string]$msg) { [Console]::Error.WriteLine("QA_DIAG $msg") }
+          $desktop=@(Get-Process explorer -ErrorAction SilentlyContinue).Count
+          $wh=(Get-Process -Id $Original).MainWindowHandle -ne 0
+          Diag "interactive=$([Environment]::UserInteractive) explorer=$desktop initialWindow=$wh"
+          Write-Output 'ready'
+          $setupId = 0
+          while ([DateTime]::UtcNow -lt $limit) {
+            $candidate = @(Get-CimInstance Win32_Process -Filter "Name='$filename'" | Where-Object {
+              $_.ExecutablePath -and $_.ExecutablePath -ine $setupPath -and
+              $_.CommandLine -match '(?:^|\s)--updated(?:\s|$)' -and $_.CommandLine -match '(?:^|\s)--force-run(?:\s|$)'
+            })
+            if ($candidate.Count -gt 1) {throw 'Ambiguous update'}
+            if ($candidate.Count -eq 1) {
+              $installedBy = $candidate[0]
+              $full = [IO.Path]::GetFullPath($installedBy.ExecutablePath)
+              if ((Split-Path (Split-Path $full -Parent) -Leaf) -ine 'pending') {throw 'Unexpected package path'}
+              if ($installedBy.CreationDate.ToUniversalTime() -lt $started) {throw 'Old package'}
+              $install=Get-Process -Id $installedBy.ProcessId
+              $null=$install.Handle
+              Assert-Package $full
+              Diag "setup-hash-ok pathLength=$($exe.Length) freeGiB=$([int]((Get-PSDrive C).Free / 1GB))"  
+              $setupId = $installedBy.ProcessId
+              $time = $installedBy.CreationDate.ToUniversalTime()
+              break
+            }
+            Start-Sleep -Seconds 2
+          }
+          if (!$setupId) {throw 'Missing updater process'}
+          function Find-App {
+            @(Get-CimInstance Win32_Process -Filter "Name='MIGRAI Desktop.exe'" | Where-Object {
+              $_.ExecutablePath -ieq $exe -and $_.CommandLine -notmatch '--type='
+            } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } | Where-Object {$_.MainWindowHandle -ne 0})
+          }
+          $grace=$null
+          $last=''
+          while ([DateTime]::UtcNow -lt $limit) {
+            $windows = @(Find-App)
+            $main=@(Get-CimInstance Win32_Process -Filter "Name='MIGRAI Desktop.exe'" | Where-Object {$_.CommandLine -notmatch '--type='})
+            $install.Refresh()
+            $exited=$install.HasExited
+            $matches=@($main|Where-Object {$_.ExecutablePath -ieq $exe}).Count
+            $snap="freeGiB=$([int]((Get-PSDrive C).Free / 1GB)) mains=$($main.Count) matches=$matches windows=$($windows.Count) original=$([bool](Get-Process -Id $Original -ErrorAction SilentlyContinue)) setupDone=$exited binary=$(Test-Path -LiteralPath $exe)"
+            if (!$exited -and $install.MainWindowHandle -ne 0) {
+              $snap+=" dialog=$($install.MainWindowTitle -match 'MIGRAI')" 
+            }
+            if ($snap -ne $last) { Diag $snap; $last=$snap }
+            if ($exited -and !$grace) {
+              Diag "setupExit=$($install.ExitCode)"
+              if ($install.ExitCode -ne 0) { throw 'Auto setup failed' }
+              $grace=[DateTime]::UtcNow.AddMinutes(3)
+            }
+            if ($grace -and [DateTime]::UtcNow -gt $grace) { throw 'No automatic restart after setup exit' }
+            if ($windows.Count -gt 1) {throw 'Too many windows'}
+            if ($windows.Count -eq 1 -and $windows[0].Id -ne $Original) {
+              $next = $windows[0]
+              if ($next.StartTime.ToUniversalTime() -lt $time) {throw 'Unrelated app'}
+              Start-Sleep -Seconds 18
+              $current = @(Find-App)
+              if ($current.Count -ne 1 -or $current[0].Id -ne $next.Id -or !$current[0].Responding) {throw 'Restart failed'}
+              $profile = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'profile-path.txt'))
+              if (!(Test-Path -LiteralPath (Join-Path $profile 'ota-marker.txt'))) {throw 'No profile'}
+              $lock = Join-Path $profile 'Local Storage/leveldb/LOCK'
+              $held = $false
+              try {
+                $h=[IO.File]::Open($lock,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+                $h.Dispose()
+              } catch [IO.IOException] {
+                if (($_.Exception.HResult -band 65535) -ne 32) {throw}
+                $held=$true
+              }
+              if (!$held) {throw 'Profile not in use'}
+              if (!$current[0].CloseMainWindow() -or !$current[0].WaitForExit(60000)) {throw 'Normal close failed'}
+              $h=[IO.File]::Open($lock,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+              $h.Dispose()
+              @{reopened=$true; responsive=$true; profileLock=$true; observedHash=$Sha; pid=$next.Id; setup=$setupId} | ConvertTo-Json -Compress
+              exit 0
+            }
+            Start-Sleep -Seconds 2
+          }
+          throw 'No automatic restart'
+          '@ | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $root 'observer.ps1')
+          @'
+          'use strict'
+          const assert = require('node:assert/strict')
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const https = require('node:https')
+          const { createHash, randomUUID, createPublicKey, verify } = require('node:crypto')
+          const { spawn, execFileSync } = require('node:child_process')
+          const { setTimeout:sleep } = require('node:timers/promises')
+          const { pipeline } = require('node:stream/promises')
+          const pin = JSON.parse('{"exe":"555d0a04d0f87e735b133bde0b3c3015653e296c381709b801355e7309218d78","feed":"550333217b20e582cad2720490b68c9a14d89d38c8f9ca942c3b7dd946b0e96f","publicKey":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOn9ADskf2vLl88focw49g+ptE8cY/sz4VgFufr+DXj+NoLB07tjpIhW9kYkNFHs3eMa6p0DnX1IZSYXs2iB1mA==","sha512":"VpdXk+ohlfcddlgMrvu+mHNwVuVueEibhudzB+iWblHDQ233tx+X90wh/0dlijcff1mpwdyczLaWod+Kp5CfWQ==","size":1303724661}')
+          const version='1.1.1'
+          const prior='1.0.25'
+          const filename='Migrai-1.1.1-win-x64.exe'
+          const feed='https://migrai.com.br/downloads/windows/x64/'
+          const root=__dirname
+          let binary
+          const mins=n=>n*60*1000
+          let step='environment'
+          function report(s){ step=s; console.log('MIGRAI_WINDOWS_PHASE '+s) }
+          function hash(data){ return createHash('sha256').update(data).digest('hex') }
+          function trusted(raw,p=pin) {
+            assert.equal(hash(raw),p.feed)
+            const m=JSON.parse(raw.toString('utf8'))
+            assert.deepEqual(Object.keys(m).sort(),['files','migraiSignature','version'])
+            assert.equal(m.version,version)
+            assert.deepEqual(m.files,[{url:filename,size:p.size,sha512:p.sha512}])
+            assert(Number.isSafeInteger(p.size) && p.size>0 && p.size<2147483648)
+            assert.match(p.exe,/^[0-9a-f]{64}$/)
+            assert.match(p.sha512,/^[a-zA-Z0-9+/]{86}==$/)
+            const key=createPublicKey({key:Buffer.from(p.publicKey,'base64'),format:'der',type:'spki'})
+            assert.equal(key.asymmetricKeyDetails.namedCurve,'prime256v1')
+            const bytes=Buffer.from(['migrai.win32.x64.stable.v1',version,String(p.size),p.sha512,''].join('\n'))
+            assert(verify('sha256',bytes,key,Buffer.from(m.migraiSignature,'base64')))
+          }
+          async function get(url,length,save) {
+            const response=await new Promise((resolve,reject)=>{
+              const r=https.get(url,{headers:{'Accept-Encoding':'identity'}},resolve)
+              r.setTimeout(90000,()=>r.destroy(new Error('timeout')))
+              r.on('error',reject)
+            })
+            assert.equal(response.statusCode,200)
+            assert(!response.headers.location && (response.headers['content-encoding']||'identity')==='identity')
+            if(url.startsWith(feed))assert.match(response.headers['cache-control'],/no-store/)
+            if(save)assert.equal(Number(response.headers['content-length']),length)
+            const h=createHash('sha256'),b=createHash('sha512'),parts=[]
+            let n=0
+            async function* count(stream){
+              for await(const chunk of stream){
+                n+=chunk.length
+                assert(n<=length)
+                h.update(chunk);b.update(chunk)
+                yield chunk
+              }
+            }
+            if(save)await pipeline(response,count,fs.createWriteStream(save,{flags:'wx'}))
+            else for await(const part of count(response))parts.push(part)
+            assert(response.complete)
+            return {bytes:n,raw:Buffer.concat(parts),sha256:h.digest('hex'),sha512:b.digest('base64')}
+          }
+          async function manifest(){ trusted((await get(feed+'latest.yml',2048)).raw) }
+          function checkStatus(s,simulated){
+            assert.equal(s.supported,true)
+            assert(!s.error)
+            assert.equal(s.mechanism,'electron-updater')
+            assert.equal(s.currentVersion,simulated?prior:version)
+            assert.equal(s.latestTag,'v'+version)
+            assert.equal(s.channel,'latest')
+            assert.equal(s.updateAvailable,simulated)
+          }
+          function policy(){
+            const dir=path.join(path.dirname(binary),'resources')
+            const stamp=JSON.parse(fs.readFileSync(path.join(dir,'install-stamp.json'),'utf8').replace(/^\uFEFF/,''))
+            assert.equal(stamp.displayVersion,version)
+            assert.equal(stamp.migraiWindowsDirect,true)
+            assert.equal(stamp.updateMechanism,'electron-updater')
+            assert.equal(stamp.productVariant,'migrai')
+            assert(!stamp.dirty)
+            const feedText=fs.readFileSync(path.join(dir,'app-update.yml'),'utf8')
+            assert(feedText.includes(feed))
+            for(const f of [binary,path.join(dir,'app.asar')])assert(fs.lstatSync(f).isFile())
+            return hash(feedText)
+          }
+          async function digest(file) {
+            const h=createHash('sha256')
+            for await(const bytes of fs.createReadStream(file))h.update(bytes)
+            return h.digest('hex')
+          }
+          async function driver(){
+            const tar=await get('https://registry.npmjs.org/playwright-core/-/playwright-core-1.65.0.tgz',16*1024*1024)
+            assert.equal(tar.sha512,'vNSKgH6YqtN7cdT/L334zo0a+YwkrpicyrHJlWWPIm/Q+Nn2SWInil01oT0mbu96U4GgoRtCYQD9CzJQgju+lA==')
+            fs.writeFileSync('driver.tgz',tar.raw,{flag:'wx'})
+            execFileSync('tar.exe',['-xzf','driver.tgz'],{stdio:'pipe'})
+            assert.equal(require('./package/package.json').version,'1.65.0')
+            return require('./package')._electron
+          }
+          function watch(pid) {
+            const child=spawn('pwsh.exe',['-NonInteractive','-NoProfile','-File','observer.ps1','Watch',pin.exe,String(pid)],{windowsHide:true,stdio:['ignore','pipe','pipe']})
+            child.stderr.on('data',b=>console.log('observer',String(b).match(/QA_DIAG [a-zA-Z0-9= .-]+|observer[.]ps1:[0-9]+|Wrong original instance|Missing updater process|Unexpected package path|Unexpected installer/)?.[0]))
+            let out=''
+            const ready=new Promise((resolve,reject)=>{
+              child.stdout.on('data',bytes=>{out+=bytes; if(out.startsWith('ready'))resolve()})
+              child.once('error',reject)
+              child.once('close',()=>reject(new Error('not ready')))
+            })
+            const done=new Promise(resolve=>{
+              child.once('error',()=>resolve(null))
+              child.once('close',code=>{
+                try{resolve(code===0?JSON.parse(out.trim().split(/\r?\n/).at(-1)):null)}catch{resolve(null)}
+              })
+            })
+            return {ready,done}
+          }
+          async function open(electron,simulate) {
+            const app=await electron.launch({executablePath:binary,env:{...process.env},cwd:root,timeout:mins(3),chromiumSandbox:true})
+            const facts=await app.evaluate(({app},x)=>{
+              const initial=app.getVersion()
+              const capable=typeof app.setVersion==='function'
+              if(x && capable)app.setVersion(x)
+              return {initial,capable,reported:app.getVersion(),packaged:app.isPackaged,profile:app.getPath('userData'),exe:process.execPath,arch:process.arch}
+            },simulate?prior:null)
+            assert.equal(facts.initial,version)
+            assert.equal(facts.reported,simulate?prior:version)
+            assert.equal(facts.packaged,true)
+            assert.equal(facts.arch,'x64')
+            assert.equal(fs.realpathSync.native(facts.exe),fs.realpathSync.native(binary))
+            const profile=fs.realpathSync.native(facts.profile)
+            assert.equal(path.dirname(profile).toLowerCase(),fs.realpathSync.native(process.env.APPDATA).toLowerCase())
+            const until=Date.now()+mins(4)
+            while(Date.now()<until){
+              for(const page of app.windows()){
+                const ready=await page.getByTestId('migrai-login').isVisible().catch(()=>false)
+                if(!ready)continue
+                const login=page.getByTestId('migrai-sign-in')
+                await login.click({trial:true,timeout:mins(2)})
+                assert.equal(await page.locator('[data-slot=aui_thread-viewport],nav,[role=alert]').count(),0)
+                const name=await page.evaluate(async()=>{
+                  const keys=Object.getOwnPropertyNames(window).filter(k=>k.endsWith('Desktop')&&window[k]?.updates?.apply&&window[k]?.updates?.check&&window[k]?.migraiDesktopAccess?.read)
+                  if(keys.length!==1 || (await window[keys[0]].migraiDesktopAccess.read()).status!=='locked')return null
+                  return keys[0]
+                })
+                assert(name)
+                const image=await login.screenshot()
+                assert(image.length>350)
+                return {app,page,profile,name,pid:await app.evaluate(()=>process.pid),loginHash:hash(image)}
+              }
+              await sleep(500)
+            }
+            throw Error('no login')
+          }
+          async function check(state,simulate) {
+            const answer=await state.page.evaluate(async name=>{
+              const s=await window[name].updates.check({force:true})
+              return {supported:s.supported,error:!!s.error,mechanism:s.mechanism,currentVersion:s.currentVersion,channel:s.channel,latestTag:s.latestTag,updateAvailable:s.updateAvailable}
+            },state.name)
+            checkStatus(answer,simulate)
+            return answer
+          }
+          function checkRestart(r,pid,p=pin){
+            assert(r?.reopened===true&&r.responsive===true&&r.profileLock===true)
+            assert.equal(r.observedHash,p.exe)
+            assert([pid,r.setup,r.pid].every(n=>Number.isSafeInteger(n)&&n>0))
+            assert.equal(new Set([pid,r.setup,r.pid]).size,3)
+          }
+          async function apply(a){
+            report('listen');const stages=[]
+            const child=a.app.process()
+            await a.page.exposeFunction('recordStage',s=>{if(['prepare','fetch','restart','error'].includes(s)&&stages.at(-1)!==s){stages.push(s);console.log('phase',s)}})
+            await a.page.evaluate(key=>{window[key].updates.onProgress(x=>window.recordStage(x.stage))},a.name)
+            report('observer-start');console.log('wrapperDistinct',a.pid!==child.pid);const monitor=watch(a.pid)
+            await monitor.ready;report('invoke-apply')
+            const handoff=a.page.evaluate(async key=>{
+              const v=await window[key].updates.apply()
+              if(!v?.handedOff)console.log('refusal',String(v?.error).match(/^[a-z-]{1,45}$/)?.[0],String(v?.message).match(/signature|assinatura|download|up.to.date|state|config|HTTP [0-9]+|timed out|compatib|blocked/i)?.[0])
+              return v?.ok===true && v?.handedOff===true && v?.mechanism==='electron-updater'
+            },a.name).then(ok=>ok?'confirmed':'refused',err=>/closed|destroyed/i.test(String(err))?'closed':'refused')
+            const observed=await Promise.race([monitor.done,handoff.then(result=>result==='refused'?null:monitor.done)])
+            report('verify-restart');checkRestart(observed,a.pid)
+            const result=await handoff;console.log('handoff',result,stages,child.exitCode)
+            assert(['confirmed','closed'].includes(result))
+            assert(!stages.includes('error')&&stages.includes('restart'))
+            assert.equal(child.exitCode,0)
+            return {result,stages,autoRestart:true,profileInUse:true,nsisSha256:observed.observedHash}
+          }
+          async function main() {
+            const env=process.env
+            assert(process.platform==='win32' && process.arch==='x64' && env.QA_WINDOWS==='disposable-2025')
+            assert(root===process.cwd() && path.basename(root)==='public-win-check')
+            assert.match(env.QA_RUN,/^[1-9]\d+$/)
+            assert.match(env.QA_REVISION,/^[0-9a-f]{40}$/)
+            assert(Number(process.versions.node.split('.')[0])>=20)
+            report('signed-manifest')
+            await manifest()
+            report('public-installer')
+            const pack=await get(feed+filename,pin.size,filename)
+            assert.equal(pack.bytes,pin.size)
+            assert.equal(pack.sha256,pin.exe)
+            assert.equal(pack.sha512,pin.sha512)
+            report('driver')
+            const electron=await driver()
+            const cache=path.join(env.LOCALAPPDATA,'migrai-updater','pending')
+            assert(!fs.existsSync(cache))
+            const initialFolders=new Set(fs.readdirSync(env.APPDATA).map(s=>s.toLowerCase()))
+            report('single-manual-install')
+            const reply=execFileSync('pwsh.exe',['-NonInteractive','-NoProfile','-File','observer.ps1','Install',pin.exe],{timeout:mins(28),stdio:'pipe',encoding:'utf8'})
+            assert.equal(JSON.parse(reply).initial,true)
+            binary=fs.readFileSync('installed.txt','utf8')
+            assert.equal(path.basename(binary),'MIGRAI Desktop.exe')
+            assert.equal(path.dirname(path.dirname(binary)).toLowerCase(),path.join(env.LOCALAPPDATA,'Programs').toLowerCase())
+            const config=policy()
+            const initial=await digest(binary)
+            report('simulate-version-only')
+            const a=await open(electron,true)
+            assert(!initialFolders.has(path.basename(a.profile).toLowerCase()))
+            fs.writeFileSync('profile-path.txt',a.profile,{flag:'wx'})
+            const marker=path.join(a.profile,'ota-marker.txt')
+            const nonce=randomUUID()
+            fs.writeFileSync(marker,nonce,{flag:'wx'})
+            await a.page.evaluate(n=>localStorage.setItem('qa.ota',n),nonce)
+            const shortcut='CommandOrControl+Shift+8'
+            const pref=await a.page.evaluate(([key,shortcut])=>window[key].quickEntry.setSettings({enabled:false,shortcut}),[a.name,shortcut])
+            assert.equal(pref.shortcut,shortcut)
+            assert.equal(pref.enabled,false)
+            report('updates-check-offer')
+            const offer=await check(a,true)
+            assert.equal(await a.app.evaluate(({app})=>app.getVersion()),prior)
+            await manifest()
+            report('updates-apply-watch-real-restart')
+            const handoff=await apply(a)
+            report('installed-identity')
+            assert.equal(initial,await digest(binary))
+            assert.equal(policy(),config)
+            report('reopen-without-simulation')
+            const b=await open(electron,false)
+            assert.equal(b.profile,a.profile)
+            assert.notEqual(b.pid,a.pid)
+            assert.equal(fs.readFileSync(marker,'utf8'),nonce)
+            assert.equal(await b.page.evaluate(()=>localStorage.getItem('qa.ota')),nonce)
+            const remembered=await b.page.evaluate(key=>window[key].quickEntry.getSettings(),b.name)
+            assert.equal(remembered.enabled,false)
+            assert.equal(remembered.shortcut,shortcut)
+            report('updates-check-current')
+            const current=await check(b,false)
+            await b.app.close()
+            await manifest()
+            const proof={schema:'win-ota-simulated/v1',run:env.QA_RUN,revision:env.QA_REVISION,originSimulated:true,
+              installed:version,feedSha256:pin.feed,packageSha256:pin.exe,installerRounds:1,offer,handoff,current,profilePreserved:true,
+              loginLocked:true,signInButtonChecks:[a.loginHash,b.loginHash],applicationUnchanged:true}
+            console.log('MIGRAI_WINDOWS_PROOF '+JSON.stringify(proof))
+          }
+          module.exports={trusted,checkStatus,checkRestart}
+          if(require.main===module)main().catch(e=>{console.error('MIGRAI_WINDOWS_CHECK_FAILED '+step+' '+e.name+' '+String(e.stack).match(/run[.]cjs:[0-9:]+/)?.[0]);process.exit(1)})
+          '@ | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $root 'run.cjs')
+          $start = [Diagnostics.ProcessStartInfo]::new()
+          $start.FileName = (Get-Command node.exe).Source
+          $start.ArgumentList.Add('run.cjs')
+          $start.UseShellExecute = $false
+          $start.WorkingDirectory = $root
+          $start.Environment.Clear()
+          foreach ($key in @('SystemRoot','windir','OS','ComSpec','Path','PATHEXT','ProgramFiles','ProgramFiles(x86)','CommonProgramFiles','ProgramData','USERPROFILE','USERNAME','APPDATA','LOCALAPPDATA','HOMEDRIVE','HOMEPATH','TEMP','TMP','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS','PSModulePath','PUBLIC')) {
+            $value = [Environment]::GetEnvironmentVariable($key)
+            if ($value) { $start.Environment[$key] = $value }
+          }
+          $start.Environment['QA_WINDOWS']='disposable-2025'
+          $start.Environment['QA_RUN']=$env:GITHUB_RUN_ID
+          $start.Environment['QA_REVISION']=$env:GITHUB_SHA
+          $child=[Diagnostics.Process]::Start($start)
+          $child.WaitForExit()
+          if ($child.ExitCode -ne 0) { throw 'Ensaio inconclusivo. Consulte a última etapa registrada.' }
